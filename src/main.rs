@@ -65,6 +65,7 @@ const CMD_SETTINGS: usize = 32;
 const CMD_RELOAD: usize = 33;
 const CMD_STARTUP: usize = 34;
 const CMD_OPEN_IMAGE: usize = 35;
+const CMD_PRTSC: usize = 36;
 const CMD_EXIT: usize = 40;
 const CMD_RECENT: usize = 100; // +index
 
@@ -72,6 +73,19 @@ const TIMER_DELAY: usize = 1;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static DELAYED: std::cell::Cell<Purpose> = const { std::cell::Cell::new(Purpose::Capture) };
+}
+
+/// Starts a capture of the given kind after `secs` seconds.
+pub fn start_delayed(secs: u32, purpose: Purpose) {
+    DELAYED.with(|d| d.set(purpose));
+    toast::show(&format!("Capturing in {secs} seconds"), "", Badge::Info, None);
+    unsafe {
+        SetTimer(Some(app_hwnd()), TIMER_DELAY, secs * 1000, None);
+    }
+}
 
 fn app_hwnd() -> HWND {
     HWND(APP_HWND.load(Ordering::Relaxed) as *mut _)
@@ -174,21 +188,70 @@ fn warn_hotkeys(failed: &[String]) {
     if failed.is_empty() {
         return;
     }
-    let prtsc = failed.iter().any(|f| f.eq_ignore_ascii_case("printscreen"));
-    let mut msg = format!("These shortcuts are already used by another app:\n\n    {}\n\n", failed.join("\n    "));
-    if prtsc {
-        msg.push_str(
-            "Windows uses the Print Screen key for its own Snipping Tool by default. To use it for Snip, turn off \
-             \"Use the Print screen key to open screen capture\" in Settings > Accessibility > Keyboard, then choose \
-             Reload settings from Snip's tray menu.\n\nOpen that Settings page now?",
-        );
-    } else {
-        msg.push_str("You can change them with Edit settings in Snip's tray menu.");
+    let msg = format!(
+        "These shortcuts are already used by another app, so Snip can't use them:\n\n    {}\n\n\
+         You can choose different ones with Edit settings in Snip's tray menu.",
+        failed.join("\n    ")
+    );
+    unsafe {
+        MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
     }
-    let flags = if prtsc { MB_YESNO | MB_ICONINFORMATION } else { MB_OK | MB_ICONINFORMATION };
-    let r = unsafe { MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), flags | MB_SETFOREGROUND) };
-    if prtsc && r == IDYES {
-        util::shell_open("ms-settings:easeofaccess-keyboard");
+}
+
+// ---- Print Screen and the Windows Snipping Tool ------------------------------------------------
+//
+// Windows 11 sends Print Screen to its own Snipping Tool unless the user turns that off. The
+// switch is a per-user registry value (the same one the Settings app changes), so Snip can flip
+// it with the user's permission and offer a tray toggle to undo it.
+
+const KEYBOARD_KEY: &str = "Control Panel\\Keyboard";
+const PRTSC_VALUE: &str = "PrintScreenKeyForSnippingEnabled";
+const SNIP_KEY: &str = "Software\\Snip";
+
+fn prtsc_opens_snipping_tool() -> bool {
+    // Missing means the Windows 11 default, which is on.
+    util::reg_get_dword(KEYBOARD_KEY, PRTSC_VALUE) != Some(0)
+}
+
+fn set_prtsc_for_snipping_tool(on: bool) {
+    util::reg_set_dword(KEYBOARD_KEY, PRTSC_VALUE, on as u32);
+    unsafe {
+        // Tell running programs (including Windows' own key handling) that the setting changed.
+        let area = util::wide("Keyboard");
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(area.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            200,
+            None,
+        );
+    }
+}
+
+fn uses_prtsc() -> bool {
+    let s = settings::get();
+    [&s.hk_region, &s.hk_screen, &s.hk_window, &s.hk_ocr, &s.hk_color, &s.hk_scroll]
+        .iter()
+        .filter_map(|h| parse_hotkey(h))
+        .any(|(_, vk)| vk == VK_SNAPSHOT.0 as u32)
+}
+
+/// Once, on first run: offer to stop Print Screen opening the Snipping Tool.
+fn offer_prtsc_takeover() {
+    if !uses_prtsc() || !prtsc_opens_snipping_tool() || util::reg_get_dword(SNIP_KEY, "PrintScreenAsked") == Some(1) {
+        return;
+    }
+    util::reg_set_dword(SNIP_KEY, "PrintScreenAsked", 1);
+    let msg = "Windows is set to open its own Snipping Tool when you press Print Screen, which would \
+               get in Snip's way.\n\nLet Print Screen open Snip instead?\n\n\
+               This changes the same Windows setting as \"Use the Print screen key to open screen capture\". \
+               You can switch it back any time from Snip's tray menu.";
+    let r = unsafe { MessageBoxW(None, &util::hstr(msg), &util::hstr("Snip"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+    if r == IDYES {
+        set_prtsc_for_snipping_tool(false);
+        toast::show("Print Screen now opens Snip", "If it still opens Snipping Tool, sign out and back in once", Badge::Check, None);
     }
 }
 
@@ -279,10 +342,7 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
                 CMD_DELAY5 => 5,
                 _ => 10,
             };
-            toast::show(&format!("Capturing in {secs} seconds"), "", Badge::Info, None);
-            unsafe {
-                SetTimer(Some(hwnd), TIMER_DELAY, secs * 1000, None);
-            }
+            start_delayed(secs, Purpose::Capture);
         }
         CMD_OPEN_FOLDER => {
             let dir = settings::get().save_dir;
@@ -310,6 +370,15 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
             warn_hotkeys(&failed);
         }
         CMD_STARTUP => toggle_startup(),
+        CMD_PRTSC => {
+            let take = prtsc_opens_snipping_tool();
+            set_prtsc_for_snipping_tool(!take);
+            if take {
+                toast::show("Print Screen now opens Snip", "If it still opens Snipping Tool, sign out and back in once", Badge::Check, None);
+            } else {
+                toast::show("Print Screen opens Snipping Tool again", "", Badge::Info, None);
+            }
+        }
         CMD_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -396,6 +465,8 @@ fn tray_menu(hwnd: HWND, app: &mut App) {
         add(m, CMD_RELOAD, "Reload settings");
         let flags = if startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(m, flags, CMD_STARTUP, &util::hstr("Start with Windows"));
+        let flags = if prtsc_opens_snipping_tool() { MF_STRING } else { MF_STRING | MF_CHECKED };
+        let _ = AppendMenuW(m, flags, CMD_PRTSC, &util::hstr("Print Screen opens Snip"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(m, CMD_EXIT, "Exit");
         let c = util::cursor_pos();
@@ -432,7 +503,7 @@ impl Handler for App {
                 }
                 WM_TIMER if wp.0 == TIMER_DELAY => {
                     let _ = KillTimer(Some(hwnd), TIMER_DELAY);
-                    start_capture();
+                    overlay::start(DELAYED.with(|d| d.get()), Mode::Region);
                     Some(LRESULT(0))
                 }
                 WM_OCR_DONE => {
@@ -516,6 +587,7 @@ fn main() {
         let hwnd = win::create(APP_CLASS, WS_EX_TOOLWINDOW, WS_POPUP, "Snip", 0, 0, 0, 0, None, app);
         APP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         add_tray(hwnd);
+        offer_prtsc_takeover();
         let failed = register_hotkeys(hwnd);
         warn_hotkeys(&failed);
         if let Some(cmd) = arg_command() {

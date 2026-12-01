@@ -6,7 +6,7 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -193,6 +193,20 @@ pub fn reg_set_string(path: &str, name: &str, value: &str) -> bool {
         let w = wide(value);
         let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
         let ok = RegSetValueExW(key, &hstr(name), None, REG_SZ, Some(bytes)).is_ok();
+        let _ = RegCloseKey(key);
+        ok
+    }
+}
+
+pub fn reg_set_dword(path: &str, name: &str, value: u32) -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, &hstr(path), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None)
+            .is_err()
+        {
+            return false;
+        }
+        let ok = RegSetValueExW(key, &hstr(name), None, REG_DWORD, Some(&value.to_le_bytes())).is_ok();
         let _ = RegCloseKey(key);
         ok
     }

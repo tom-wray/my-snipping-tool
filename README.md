@@ -21,11 +21,12 @@ A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
 
 Clicking the tray icon also captures an area. Right-click it for delayed capture, recent captures, settings and more.
 
-> Windows 11 uses `PrtSc` for its own Snipping Tool by default. If Snip says the key is already in use, turn off **Settings → Accessibility → Keyboard → "Use the Print screen key to open screen capture"**, then choose **Reload settings** from Snip's tray menu.
+> Windows 11 sends `PrtSc` to its own Snipping Tool by default. On first run Snip offers to switch that off; you can change it back any time with **Print Screen opens Snip** in the tray menu. If the Snipping Tool still opens afterwards, sign out and back in once.
 
 ### In the overlay
 
 - `R` Rectangle, `F` Freeform, `W` Window, `S` Screen, `A` all screens.
+- The dropdown next to the mode buttons switches the capture type (screenshot, copy text, pick a colour, scrolling capture) and starts a 3, 5 or 10 second timer. The keys `X` (screenshot), `T` (text), `P` (colour) and `L` (scrolling) switch the type too.
 - Arrow keys move the cursor by one pixel.
 - `C` copies the colour under the cursor and `M` turns the magnifier on or off.
 - `Esc` or right-click cancels.

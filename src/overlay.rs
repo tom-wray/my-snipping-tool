@@ -66,7 +66,34 @@ struct Tile {
 enum Btn {
     Mode(Mode),
     AllScreens,
+    /// Dropdown for the capture type (screenshot, text, colour, scrolling) and delay.
+    Menu,
     Close,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MenuItem {
+    Purpose(Purpose),
+    Delay(u32),
+}
+
+const MENU: [MenuItem; 7] = [
+    MenuItem::Purpose(Purpose::Capture),
+    MenuItem::Purpose(Purpose::Text),
+    MenuItem::Purpose(Purpose::Color),
+    MenuItem::Purpose(Purpose::Scroll),
+    MenuItem::Delay(3),
+    MenuItem::Delay(5),
+    MenuItem::Delay(10),
+];
+
+fn purpose_icon(p: Purpose) -> Icon {
+    match p {
+        Purpose::Capture => Icon::Camera,
+        Purpose::Text => Icon::Ocr,
+        Purpose::Color => Icon::Eyedropper,
+        Purpose::Scroll => Icon::Scroll,
+    }
 }
 
 struct Overlay {
@@ -87,6 +114,8 @@ struct Overlay {
     hover_btn: Option<usize>,
     /// Cursor is anywhere over the toolbar, including the gaps between buttons.
     in_bar: bool,
+    menu_open: bool,
+    menu_hover: Option<usize>,
     magnifier: bool,
     done: bool,
 }
@@ -103,18 +132,56 @@ impl Overlay {
     }
 
     fn buttons(&self) -> Vec<Btn> {
-        match self.purpose {
-            Purpose::Capture => vec![
-                Btn::Mode(Mode::Region),
-                Btn::Mode(Mode::Freeform),
-                Btn::Mode(Mode::Window),
-                Btn::Mode(Mode::Screen),
-                Btn::AllScreens,
-                Btn::Close,
-            ],
-            Purpose::Text => vec![Btn::Mode(Mode::Region), Btn::Mode(Mode::Window), Btn::Mode(Mode::Screen), Btn::Close],
-            Purpose::Color | Purpose::Scroll => vec![],
+        use Mode::*;
+        let mut v = match self.purpose {
+            Purpose::Capture => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen), Btn::AllScreens],
+            Purpose::Text => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen)],
+            Purpose::Scroll => vec![Btn::Mode(Region), Btn::Mode(Window)],
+            Purpose::Color => vec![],
+        };
+        v.push(Btn::Menu);
+        v.push(Btn::Close);
+        v
+    }
+
+    fn has_mode(&self, m: Mode) -> bool {
+        self.buttons().contains(&Btn::Mode(m))
+    }
+
+    fn set_purpose(&mut self, hwnd: HWND, p: Purpose) {
+        self.purpose = p;
+        if !self.has_mode(self.mode) {
+            self.mode = Mode::Region;
         }
+        self.sel = None;
+        self.lasso.clear();
+        self.menu_open = false;
+        self.update_hover();
+        win::invalidate(hwnd);
+    }
+
+    /// The dropdown panel and its rows, below the Menu button.
+    fn menu_rects(&self) -> (D2D_RECT_F, Vec<(MenuItem, D2D_RECT_F)>) {
+        let s = self.scale();
+        let Some((_, b)) = self.button_rects().into_iter().find(|(b, _)| *b == Btn::Menu) else {
+            return (D2D_RECT_F::default(), vec![]);
+        };
+        let w = 280.0 * s;
+        let row = 36.0 * s;
+        let sep = 9.0 * s;
+        let m = self.to_client(self.home.rect);
+        let x = b.left.min(m.right() as f32 - w - 8.0 * s);
+        let top = b.bottom + 10.0 * s;
+        let mut y = top + 4.0 * s;
+        let mut rows = vec![];
+        for (i, it) in MENU.iter().enumerate() {
+            if i == 4 {
+                y += sep;
+            }
+            rows.push((*it, rf(x + 4.0 * s, y, w - 8.0 * s, row)));
+            y += row;
+        }
+        (rf(x, top, w, y + 4.0 * s - top), rows)
     }
 
     /// Toolbar button rectangles in client coordinates.
@@ -125,19 +192,27 @@ impl Overlay {
         }
         let s = self.scale();
         let size = 40.0 * s;
+        let menu_w = 56.0 * s;
         let pad = 4.0 * s;
-        let gap = 9.0 * s; // divider before Close
-        let total = btns.len() as f32 * size + pad * 2.0 + gap;
+        let gap = 9.0 * s; // room for a divider
+        let width = |b: &Btn| if *b == Btn::Menu { menu_w } else { size };
+        // Dividers go before the Menu button (when there are mode buttons) and before Close.
+        let gap_before = |i: usize, b: &Btn| match b {
+            Btn::Menu => i > 0,
+            Btn::Close => true,
+            _ => false,
+        };
+        let total: f32 = btns.iter().enumerate().map(|(i, b)| width(b) + if gap_before(i, b) { gap } else { 0.0 }).sum::<f32>() + pad * 2.0;
         let m = self.to_client(self.home.rect);
         let mut x = m.x as f32 + (m.w as f32 - total) / 2.0 + pad;
         let y = m.y as f32 + 16.0 * s + pad;
         let mut out = vec![];
-        for b in btns {
-            if b == Btn::Close {
+        for (i, b) in btns.into_iter().enumerate() {
+            if gap_before(i, &b) {
                 x += gap;
             }
-            out.push((b, rf(x, y, size, size)));
-            x += size;
+            out.push((b, rf(x, y, width(&b), size)));
+            x += width(&b);
         }
         out
     }
@@ -165,6 +240,14 @@ impl Overlay {
         let (x, y) = self.mouse;
         self.hover_btn = self.button_rects().iter().position(|(_, r)| gfx::rect_contains(r, x as f32, y as f32));
         self.in_bar = self.toolbar_rect().map(|r| gfx::rect_contains(&r, x as f32, y as f32)).unwrap_or(false);
+        self.menu_hover = None;
+        if self.menu_open {
+            let (panel, rows) = self.menu_rects();
+            if gfx::rect_contains(&panel, x as f32, y as f32) {
+                self.in_bar = true;
+                self.menu_hover = rows.iter().position(|(_, r)| gfx::rect_contains(r, x as f32, y as f32));
+            }
+        }
         self.hover_win = None;
         if self.in_bar || self.down.is_some() {
             return;
@@ -227,7 +310,23 @@ impl Overlay {
                 let r = self.shot.bounds();
                 self.finish(hwnd, r, None);
             }
+            Btn::Menu => {
+                self.menu_open = !self.menu_open;
+                self.update_hover();
+                win::invalidate(hwnd);
+            }
             Btn::Close => self.close(hwnd),
+        }
+    }
+
+    fn press_menu(&mut self, hwnd: HWND, it: MenuItem) {
+        match it {
+            MenuItem::Purpose(p) => self.set_purpose(hwnd, p),
+            MenuItem::Delay(secs) => {
+                let p = self.purpose;
+                self.close(hwnd);
+                crate::start_delayed(secs, p);
+            }
         }
     }
 
@@ -355,6 +454,7 @@ impl Overlay {
                 self.draw_magnifier(&p, &t);
             }
             self.draw_hint(&p, &t);
+            self.draw_menu(&p, &t);
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
             }
@@ -377,16 +477,22 @@ impl Overlay {
         let s = self.scale();
         p.panel(bar, 8.0 * s, t.surface, t.surface_border, 10.0 * s);
         for (i, (b, r)) in self.button_rects().into_iter().enumerate() {
-            let active = matches!(b, Btn::Mode(m) if m == self.mode);
+            let active = matches!(b, Btn::Mode(m) if m == self.mode) || (b == Btn::Menu && self.menu_open);
             let inner = gfx::inset(r, 2.0 * s);
             if active {
                 p.round(inner, 4.0 * s, t.selected);
             } else if self.hover_btn == Some(i) {
                 p.round(inner, 4.0 * s, t.hover);
             }
-            if b == Btn::Close {
+            if b == Btn::Close || (b == Btn::Menu && i > 0) {
                 let x = r.left - 4.5 * s;
                 p.line(x, r.top + 8.0 * s, x, r.bottom - 8.0 * s, t.divider, 1.0);
+            }
+            if b == Btn::Menu {
+                let cy = (r.top + r.bottom) / 2.0;
+                icons::draw(p, purpose_icon(self.purpose), r.left + 20.0 * s, cy, 16.0 * s, t.text);
+                icons::draw(p, Icon::ChevronDown, r.right - 15.0 * s, cy, 10.0 * s, t.text_dim);
+                continue;
             }
             let icon = match b {
                 Btn::Mode(Mode::Region) => Icon::Rect,
@@ -395,6 +501,7 @@ impl Overlay {
                 Btn::Mode(Mode::Screen) => Icon::Screen,
                 Btn::AllScreens => Icon::AllScreens,
                 Btn::Close => Icon::Close,
+                Btn::Menu => Icon::ChevronDown,
             };
             let col = if active { t.accent } else { t.text };
             icons::draw(p, icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 16.0 * s, col);
@@ -405,7 +512,7 @@ impl Overlay {
             }
         }
         // Tooltip for the hovered button.
-        if let Some(i) = self.hover_btn {
+        if let Some(i) = self.hover_btn.filter(|_| !self.menu_open) {
             let (b, r) = self.button_rects()[i];
             let tip = match b {
                 Btn::Mode(Mode::Region) => "Rectangle  (R)",
@@ -413,6 +520,7 @@ impl Overlay {
                 Btn::Mode(Mode::Window) => "Window  (W)",
                 Btn::Mode(Mode::Screen) => "Full screen  (S)",
                 Btn::AllScreens => "All screens  (A)",
+                Btn::Menu => "Capture type and timer",
                 Btn::Close => "Close  (Esc)",
             };
             let (tw, _) = gfx::measure(tip, 12.0 * s, 400);
@@ -425,8 +533,42 @@ impl Overlay {
         }
     }
 
+    fn draw_menu(&self, p: &Painter, t: &theme::Theme) {
+        if !self.menu_open {
+            return;
+        }
+        let s = self.scale();
+        let st = crate::settings::get();
+        let (panel, rows) = self.menu_rects();
+        p.panel(panel, 8.0 * s, t.surface, t.surface_border, 12.0 * s);
+        for (i, (it, r)) in rows.iter().enumerate() {
+            let (icon, label, key) = match it {
+                MenuItem::Purpose(Purpose::Capture) => (Icon::Camera, "Screenshot".to_string(), st.hk_region.clone()),
+                MenuItem::Purpose(Purpose::Text) => (Icon::Ocr, "Copy text".to_string(), st.hk_ocr.clone()),
+                MenuItem::Purpose(Purpose::Color) => (Icon::Eyedropper, "Pick a colour".to_string(), st.hk_color.clone()),
+                MenuItem::Purpose(Purpose::Scroll) => (Icon::Scroll, "Scrolling capture".to_string(), st.hk_scroll.clone()),
+                MenuItem::Delay(n) => (Icon::Timer, format!("Capture in {n} seconds"), String::new()),
+            };
+            let current = matches!(it, MenuItem::Purpose(pp) if *pp == self.purpose);
+            if current {
+                p.round(*r, 4.0 * s, t.selected);
+                p.round(rf(r.left, r.top + 10.0 * s, 3.0 * s, r.bottom - r.top - 20.0 * s), 1.5 * s, t.accent);
+            } else if self.menu_hover == Some(i) {
+                p.round(*r, 4.0 * s, t.hover);
+            }
+            let cy = (r.top + r.bottom) / 2.0;
+            icons::draw(p, icon, r.left + 20.0 * s, cy, 16.0 * s, if current { t.accent } else { t.text });
+            p.text(&label, rf(r.left + 40.0 * s, r.top, 150.0 * s, r.bottom - r.top), 13.0 * s, 400, t.text, Align::Left);
+            p.text(&key, rf(r.right - 120.0 * s, r.top, 110.0 * s, r.bottom - r.top), 11.5 * s, 400, t.text_dim, Align::Right);
+            if i == 3 {
+                let y = r.bottom + 4.5 * s;
+                p.line(panel.left + 1.0, y, panel.right - 1.0, y, t.divider, 1.0);
+            }
+        }
+    }
+
     fn draw_hint(&self, p: &Painter, t: &theme::Theme) {
-        if self.down.is_some() || self.in_bar {
+        if self.down.is_some() || self.in_bar || self.menu_open {
             return;
         }
         let s = self.scale();
@@ -569,6 +711,19 @@ impl Handler for Overlay {
                 WM_LBUTTONDOWN => {
                     self.mouse = util::lparam_point(lp);
                     let rects = self.button_rects();
+                    if self.menu_open {
+                        let (panel, rows) = self.menu_rects();
+                        let (x, y) = (self.mouse.0 as f32, self.mouse.1 as f32);
+                        if let Some((it, _)) = rows.iter().find(|(_, r)| gfx::rect_contains(r, x, y)) {
+                            self.press_menu(hwnd, *it);
+                        } else if !gfx::rect_contains(&panel, x, y) {
+                            // Any click outside the open menu just closes it (the Menu button toggles).
+                            self.menu_open = false;
+                            self.update_hover();
+                            win::invalidate(hwnd);
+                        }
+                        return Some(LRESULT(0));
+                    }
                     if let Some(i) = self.hover_btn {
                         if let Some((b, _)) = rects.get(i) {
                             self.press_button(hwnd, *b);
@@ -654,7 +809,11 @@ impl Handler for Overlay {
                     };
                     match vk {
                         VK_ESCAPE => {
-                            if self.down.is_some() {
+                            if self.menu_open {
+                                self.menu_open = false;
+                                self.update_hover();
+                                win::invalidate(hwnd);
+                            } else if self.down.is_some() {
                                 self.down = None;
                                 self.sel = None;
                                 self.lasso.clear();
@@ -675,32 +834,35 @@ impl Handler for Overlay {
                                 self.finish(hwnd, w, None);
                             }
                         }
-                        _ => {
-                            if !self.buttons().is_empty() && self.down.is_none() {
-                                let ch = vk.0 as u8 as char;
-                                let new_mode = match ch {
-                                    'R' => Some(Mode::Region),
-                                    'F' if self.purpose == Purpose::Capture => Some(Mode::Freeform),
-                                    'W' => Some(Mode::Window),
-                                    'S' => Some(Mode::Screen),
-                                    _ => None,
-                                };
-                                if let Some(m) = new_mode {
-                                    self.mode = m;
+                        _ if self.down.is_none() => {
+                            let ch = vk.0 as u8 as char;
+                            let new_mode = match ch {
+                                'R' => Some(Mode::Region),
+                                'F' => Some(Mode::Freeform),
+                                'W' => Some(Mode::Window),
+                                'S' => Some(Mode::Screen),
+                                _ => None,
+                            };
+                            match ch {
+                                _ if new_mode.map(|m| self.has_mode(m)).unwrap_or(false) => {
+                                    self.mode = new_mode.unwrap();
                                     self.update_hover();
                                     win::invalidate(hwnd);
-                                } else if ch == 'A' && self.purpose == Purpose::Capture {
-                                    self.press_button(hwnd, Btn::AllScreens);
-                                } else if ch == 'C' {
-                                    self.pick_color(hwnd);
-                                } else if ch == 'M' {
+                                }
+                                'A' if self.buttons().contains(&Btn::AllScreens) => self.press_button(hwnd, Btn::AllScreens),
+                                'C' => self.pick_color(hwnd),
+                                'T' => self.set_purpose(hwnd, Purpose::Text),
+                                'P' => self.set_purpose(hwnd, Purpose::Color),
+                                'L' => self.set_purpose(hwnd, Purpose::Scroll),
+                                'X' => self.set_purpose(hwnd, Purpose::Capture),
+                                'M' => {
                                     self.magnifier = !self.magnifier;
                                     win::invalidate(hwnd);
                                 }
-                            } else if vk.0 as u8 as char == 'C' {
-                                self.pick_color(hwnd);
+                                _ => {}
                             }
                         }
+                        _ => {}
                     }
                     Some(LRESULT(0))
                 }
@@ -749,6 +911,8 @@ pub fn start(purpose: Purpose, mode: Mode) {
         hover_win: None,
         hover_btn: None,
         in_bar: false,
+        menu_open: false,
+        menu_hover: None,
         magnifier,
         done: false,
     };

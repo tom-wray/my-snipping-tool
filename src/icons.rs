@@ -34,6 +34,9 @@ pub enum Icon {
     Scroll,
     Resize,
     Check,
+    Camera,
+    Timer,
+    ChevronDown,
 }
 
 /// Draws `icon` centred on (cx, cy) in a `size`-pixel box.
@@ -193,5 +196,19 @@ pub fn draw(p: &Painter, icon: Icon, cx: f32, cy: f32, size: f32, c: D2D1_COLOR_
             poly(&[(3.0, 8.0), (3.0, 13.0), (8.0, 13.0)], false);
         }
         Icon::Check => poly(&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)], false),
+        Icon::Camera => {
+            rrect(1.5, 4.5, 14.5, 13.5, 2.0);
+            poly(&[(5.0, 4.5), (6.2, 2.5), (9.8, 2.5), (11.0, 4.5)], false);
+            let (x, y) = m(8.0, 9.0);
+            p.ellipse_stroke(x, y, 2.6 * s, 2.6 * s, c, w);
+        }
+        Icon::Timer => {
+            let (x, y) = m(8.0, 9.0);
+            p.ellipse_stroke(x, y, 5.75 * s, 5.75 * s, c, w);
+            line(8.0, 9.0, 8.0, 6.0);
+            line(8.0, 9.0, 10.0, 10.5);
+            line(6.5, 1.5, 9.5, 1.5);
+        }
+        Icon::ChevronDown => poly(&[(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)], false),
     }
 }
