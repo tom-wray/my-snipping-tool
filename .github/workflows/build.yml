@@ -51,6 +51,7 @@ jobs:
           "tag=v$ver" >> $env:GITHUB_OUTPUT
           "new=$new" >> $env:GITHUB_OUTPUT
           Write-Host "Version v$ver, new release: $new"
+          exit 0  # "release not found" above is the expected case, not a failure
       - name: Publish release
         if: steps.version.outputs.new == 'true'
         uses: softprops/action-gh-release@v2
