@@ -119,6 +119,6 @@ Things to know if you run Snip on a managed work laptop:
 
 Download the latest `Snip.exe` from the [Releases page](https://github.com/tom-wray/my-snipping-tool/releases/latest).
 
-To publish a new version, bump `version` in `Cargo.toml`, then create a release on GitHub
-(**Releases → Draft a new release**, new tag such as `v0.2.0`, **Publish**). The build workflow
-attaches `Snip.exe` and its SHA-256 checksum to the release a few minutes later.
+To publish a new version, bump `version` in `Cargo.toml` and push to the default branch. The
+build workflow notices there is no release for that version yet, creates one (tag `v<version>`)
+and attaches `Snip.exe` and its SHA-256 checksum.
