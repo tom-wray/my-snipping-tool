@@ -38,6 +38,14 @@ pub enum Icon {
     Timer,
     ChevronDown,
     Record,
+    Speaker,
+    Mic,
+    Play,
+    Pause,
+    Scissors,
+    Trash,
+    Zoom,
+    Film,
 }
 
 /// Draws `icon` centred on (cx, cy) in a `size`-pixel box.
@@ -211,6 +219,54 @@ pub fn draw(p: &Painter, icon: Icon, cx: f32, cy: f32, size: f32, c: D2D1_COLOR_
             line(6.5, 1.5, 9.5, 1.5);
         }
         Icon::ChevronDown => poly(&[(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)], false),
+        Icon::Speaker => {
+            poly(&[(2.0, 6.0), (5.0, 6.0), (9.0, 2.5), (9.0, 13.5), (5.0, 10.0), (2.0, 10.0)], true);
+            poly(&[(11.5, 5.5), (12.5, 8.0), (11.5, 10.5)], false);
+        }
+        Icon::Mic => {
+            rrect(5.5, 1.5, 10.5, 10.0, 2.5);
+            poly(&[(3.0, 7.5), (3.5, 10.0), (6.0, 12.5), (10.0, 12.5), (12.5, 10.0), (13.0, 7.5)], false);
+            line(8.0, 12.5, 8.0, 14.5);
+        }
+        Icon::Play => {
+            let v: Vec<(f32, f32)> = [(4.5, 2.5), (13.0, 8.0), (4.5, 13.5)].iter().map(|&(x, y)| m(x, y)).collect();
+            if let Some(g) = gfx::path(&v, true, true) {
+                p.geom_fill(&g, c);
+            }
+        }
+        Icon::Pause => {
+            let (a, b) = m(4.0, 2.5);
+            p.round(gfx::rf(a, b, 2.75 * s, 11.0 * s), 1.0 * s, c);
+            let (a, b) = m(9.25, 2.5);
+            p.round(gfx::rf(a, b, 2.75 * s, 11.0 * s), 1.0 * s, c);
+        }
+        Icon::Scissors => {
+            let (x, y) = m(4.5, 12.0);
+            p.ellipse_stroke(x, y, 2.3 * s, 2.3 * s, c, w);
+            let (x, y) = m(11.5, 12.0);
+            p.ellipse_stroke(x, y, 2.3 * s, 2.3 * s, c, w);
+            line(5.8, 10.2, 11.5, 1.5);
+            line(10.2, 10.2, 4.5, 1.5);
+        }
+        Icon::Trash => {
+            line(2.0, 4.0, 14.0, 4.0);
+            poly(&[(6.0, 4.0), (6.5, 2.0), (9.5, 2.0), (10.0, 4.0)], false);
+            poly(&[(3.5, 4.0), (4.5, 14.0), (11.5, 14.0), (12.5, 4.0)], false);
+        }
+        Icon::Zoom => {
+            let (x, y) = m(7.0, 7.0);
+            p.ellipse_stroke(x, y, 4.75 * s, 4.75 * s, c, w);
+            line(10.5, 10.5, 14.0, 14.0);
+            line(5.0, 7.0, 9.0, 7.0);
+            line(7.0, 5.0, 7.0, 9.0);
+        }
+        Icon::Film => {
+            rrect(1.5, 2.5, 14.5, 13.5, 1.5);
+            line(4.5, 2.5, 4.5, 13.5);
+            line(11.5, 2.5, 11.5, 13.5);
+            line(1.5, 8.0, 4.5, 8.0);
+            line(11.5, 8.0, 14.5, 8.0);
+        }
         Icon::Record => {
             let (x, y) = m(8.0, 8.0);
             p.ellipse_stroke(x, y, 6.25 * s, 6.25 * s, c, w);

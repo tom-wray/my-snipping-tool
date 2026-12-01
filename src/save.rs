@@ -151,6 +151,31 @@ pub fn save_as(owner: HWND, img: &Image) -> Option<PathBuf> {
     }
 }
 
+/// A Save As dialog for other file types. `filters` are (description, pattern) pairs.
+pub fn save_dialog(owner: HWND, dir: &Path, name: &str, filters: &[(&str, &str)], ext: &str) -> Option<PathBuf> {
+    unsafe {
+        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wide: Vec<(Vec<u16>, Vec<u16>)> = filters.iter().map(|(n, p)| (util::wide(n), util::wide(p))).collect();
+        let specs: Vec<COMDLG_FILTERSPEC> = wide.iter().map(|(n, p)| COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(p.as_ptr()) }).collect();
+        let _ = dlg.SetFileTypes(&specs);
+        let _ = dlg.SetDefaultExtension(&util::hstr(ext));
+        let _ = dlg.SetFileName(&util::hstr(name));
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&util::hstr(&dir.to_string_lossy()), None) {
+            let _ = dlg.SetFolder(&folder);
+        }
+        if let Ok(opts) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES);
+        }
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(p.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(p.0 as *const _));
+        Some(path)
+    }
+}
+
 /// Loads any image Windows can decode, as premultiplied BGRA.
 pub fn load(path: &Path) -> Option<Image> {
     unsafe {

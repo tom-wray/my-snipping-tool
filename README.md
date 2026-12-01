@@ -83,9 +83,29 @@ Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
 
 ### Recording
 
-Choose **Record video** in the overlay dropdown, the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen. A frame marks the area and a small bar shows the time, with pause and stop buttons. The frame and bar aren't recorded. Stop with the bar, the tray menu or `Ctrl+Alt+R`.
+Choose **Record video** in the overlay dropdown or the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen.
 
-Recordings are saved as MP4 (H.264, using the PC's hardware encoder when there is one) to `Videos\Screen Recordings`, which you can change in the settings along with the frame rate. Audio and a video editor are coming next.
+- **While recording.** A frame marks the area. A small bar shows the time, with buttons for system sound, microphone, pause and stop. The frame and bar aren't recorded.
+- **Audio.** The sound buttons can be switched during the recording, and Snip remembers your choice. System sound starts on and the microphone starts off.
+- **Stopping.** Use the bar, the tray menu or `Ctrl+Alt+R`.
+- **The file.** Recordings are saved as MP4 (H.264 video, AAC audio) to `Videos\Screen Recordings`. Snip uses the PC's hardware encoder when there is one, and DXGI Desktop Duplication when the area is on a single screen. You can change the folder and the frame rate in the settings.
+- **Editing.** The video editor opens when you stop. You can turn that off with `edit_after_record`.
+
+### Video editor
+
+Opens after a recording, or with **Open image or video…** in the tray menu.
+
+- **Timeline.**
+  - Click or drag the ruler to move the playhead, then press `Space` to play.
+  - Drag the ends of a part to trim it.
+  - `S` splits at the playhead. Select a part and press `Delete` to cut it out.
+  - The speed button sets each part's speed, from 0.5× to 4×.
+- **On the video.** Text, arrows, boxes, blur and zoom-ins start at the playhead and show for 3 seconds. Each one gets a bar under the timeline: drag its ends to change when it shows, or drag the middle to move it. Blur covers the whole video unless you shorten it.
+- **Crop.** Draw the area to keep. Zoom-ins ease in and out smoothly.
+- **Audio.** Mute the audio with the speaker button or `M`.
+- **Export.** Export to MP4 (`Ctrl+E`), or to an animated GIF of up to 960 px wide at 15 fps. Exports run in the background and you can cancel them.
+
+The preview plays without sound.
 
 ### Pinned captures
 

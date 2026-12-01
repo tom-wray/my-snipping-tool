@@ -6,14 +6,17 @@
 #![windows_subsystem = "windows"]
 
 mod annot;
+mod audio;
 mod capture;
 mod clipboard;
 mod countdown;
+mod dupl;
 mod editor;
 mod frame;
 mod gfx;
 mod icons;
 mod image;
+mod media;
 mod install;
 mod ocr;
 mod overlay;
@@ -26,6 +29,7 @@ mod theme;
 mod toast;
 mod update;
 mod util;
+mod vedit;
 mod win;
 
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -453,8 +457,8 @@ fn open_image_dialog(hwnd: HWND) {
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     unsafe {
         let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
-        let name = util::wide("Images");
-        let spec = util::wide("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp");
+        let name = util::wide("Images and videos");
+        let spec = util::wide("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.mp4");
         let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
         if dlg.Show(Some(hwnd)).is_err() {
             return;
@@ -463,7 +467,9 @@ fn open_image_dialog(hwnd: HWND) {
         let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) else { return };
         let path = std::path::PathBuf::from(p.to_string().unwrap_or_default());
         CoTaskMemFree(Some(p.0 as *const _));
-        if let Some(img) = save::load(&path) {
+        if path.extension().map(|e| e.eq_ignore_ascii_case("mp4")).unwrap_or(false) {
+            vedit::open(&path);
+        } else if let Some(img) = save::load(&path) {
             editor::open(img, None);
         }
     }
@@ -658,7 +664,7 @@ fn tray_menu(hwnd: HWND, app: &mut App) {
             add(recent, CMD_OPEN_HISTORY, "Open history folder");
             let _ = AppendMenuW(m, MF_POPUP, recent.0 as usize, &util::hstr("Recent captures"));
         }
-        add(m, CMD_OPEN_IMAGE, "Open image…");
+        add(m, CMD_OPEN_IMAGE, "Open image or video…");
         add(m, CMD_OPEN_FOLDER, "Open screenshots folder");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(m, CMD_SETTINGS, "Edit settings");

@@ -8,6 +8,9 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::capture;
 use crate::frame;
 use crate::gfx::{self, rf, Align, Painter};
@@ -20,8 +23,53 @@ const TICK: usize = 1;
 const SHOOT: usize = 2;
 const ESC_ID: i32 = 1;
 
+/// The large, see-through number in the middle of the area. Clicks pass through it.
+struct BigNumber {
+    left: Rc<Cell<u32>>,
+    rt: Option<ID2D1HwndRenderTarget>,
+}
+
+impl Handler for BigNumber {
+    fn msg(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+        unsafe {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    BeginPaint(hwnd, &mut ps);
+                    let (w, h) = win::client_size(hwnd);
+                    if self.rt.is_none() {
+                        self.rt = gfx::hwnd_target(hwnd, w as u32, h as u32).ok();
+                    }
+                    if let Some(rt) = self.rt.clone() {
+                        if let Ok(p) = Painter::new(&rt) {
+                            let t = theme::current();
+                            let (w, h) = (w as f32, h as f32);
+                            rt.BeginDraw();
+                            // Colour-keyed background: everything magenta is invisible.
+                            rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }));
+                            let r = w.min(h) / 2.0 - 2.0;
+                            p.ellipse(w / 2.0, h / 2.0, r, r, theme::rgb(0x1F1F1F));
+                            p.ellipse_stroke(w / 2.0, h / 2.0, r - r * 0.06, r - r * 0.06, t.accent, r * 0.09);
+                            let n = self.left.get().to_string();
+                            p.text(&n, rf(0.0, 0.0, w, h * 0.98), r * 1.15, 700, theme::rgb(0xFFFFFF), Align::Center);
+                            let _ = rt.EndDraw(None, None);
+                        }
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    Some(LRESULT(0))
+                }
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_NCHITTEST => Some(LRESULT(HTTRANSPARENT as isize)),
+                _ => None,
+            }
+        }
+    }
+}
+
 struct Countdown {
     left: u32,
+    shown: Rc<Cell<u32>>,
+    big: HWND,
     purpose: Purpose,
     area: Rect,
     lasso: Option<Vec<(f32, f32)>>,
@@ -34,6 +82,7 @@ struct Countdown {
 impl Countdown {
     fn cancel(&mut self, hwnd: HWND) {
         unsafe {
+            let _ = DestroyWindow(self.big);
             let _ = DestroyWindow(self.frame);
             let _ = DestroyWindow(hwnd);
         }
@@ -84,14 +133,17 @@ impl Handler for Countdown {
                 }
                 WM_TIMER if wp.0 == TICK => {
                     self.left = self.left.saturating_sub(1);
+                    self.shown.set(self.left);
                     if self.left == 0 {
                         let _ = KillTimer(Some(hwnd), TICK);
                         // Hide our windows, give the screen a moment to repaint, then capture.
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = DestroyWindow(self.big);
                         let _ = DestroyWindow(self.frame);
-                        SetTimer(Some(hwnd), SHOOT, 120, None);
+                        SetTimer(Some(hwnd), SHOOT, 150, None);
                     } else {
                         win::invalidate(hwnd);
+                        win::invalidate(self.big);
                     }
                     Some(LRESULT(0))
                 }
@@ -144,7 +196,29 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
         area.y + gap
     };
     let frame = frame::show(area);
-    let cd = Countdown { left: secs.max(1), purpose, area, lasso, flip, frame, scale: s, rt: None };
+    let secs = secs.max(1);
+    let shown = Rc::new(Cell::new(secs));
+    // Big number in the middle of the area, sized to it (but never tiny or huge).
+    let d = ((area.w.min(area.h) as f32 * 0.45).clamp(110.0 * s, 240.0 * s)) as i32;
+    let big = win::create(
+        "SnipCountdownBig",
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_POPUP,
+        "",
+        area.x + (area.w - d) / 2,
+        area.y + (area.h - d) / 2,
+        d,
+        d,
+        None,
+        BigNumber { left: shown.clone(), rt: None },
+    );
+    unsafe {
+        // Magenta is see-through; the rest is drawn at 85% so you can still see behind it.
+        let _ = SetLayeredWindowAttributes(big, windows::Win32::Foundation::COLORREF(0x00FF00FF), 217, LWA_COLORKEY | LWA_ALPHA);
+        let _ = SetWindowDisplayAffinity(big, WDA_EXCLUDEFROMCAPTURE);
+        let _ = ShowWindow(big, SW_SHOWNOACTIVATE);
+    }
+    let cd = Countdown { left: secs, shown, big, purpose, area, lasso, flip, frame, scale: s, rt: None };
     let hwnd = win::create("SnipCountdown", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "", x, y, w, h, None, cd);
     theme::style_popup(hwnd, false);
     unsafe {

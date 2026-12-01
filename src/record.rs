@@ -20,7 +20,10 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture;
+use crate::audio;
+use crate::dupl;
 use crate::frame;
+use crate::icons::{self, Icon};
 use crate::gfx::{self, rf, Align, Painter};
 use crate::settings;
 use crate::theme::{self, rgb};
@@ -36,6 +39,12 @@ static BAR: AtomicIsize = AtomicIsize::new(0);
 struct Shared {
     stop: AtomicBool,
     paused: AtomicBool,
+    /// Live toggles from the control bar.
+    sys_on: AtomicBool,
+    mic_on: AtomicBool,
+    /// Whether each audio device could be opened (set by the recording thread).
+    sys_ok: AtomicBool,
+    mic_ok: AtomicBool,
     /// Recorded time (pauses excluded), in milliseconds.
     elapsed_ms: AtomicU64,
 }
@@ -72,6 +81,7 @@ fn video_path() -> PathBuf {
 struct Encoder {
     writer: IMFSinkWriter,
     stream: u32,
+    audio: u32,
     w: u32,
     h: u32,
 }
@@ -99,6 +109,8 @@ impl Encoder {
             out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
+            // A keyframe every second keeps seeking quick in the video editor.
+            out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps)?;
             let stream = writer.AddStream(&out)?;
 
             let input = MFCreateMediaType()?;
@@ -109,8 +121,28 @@ impl Encoder {
             input.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
             writer.SetInputMediaType(stream, &input, None)?;
+
+            // Audio: 48 kHz stereo 16-bit PCM in, AAC 192 kbit/s out.
+            let aout = MFCreateMediaType()?;
+            aout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            aout.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            aout.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+            aout.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            aout.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            let audio_stream = writer.AddStream(&aout)?;
+            let ain = MFCreateMediaType()?;
+            ain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            ain.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            ain.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
+            ain.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            ain.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::RATE * 4)?;
+            writer.SetInputMediaType(audio_stream, &ain, None)?;
+
             writer.BeginWriting()?;
-            Ok(Encoder { writer, stream, w, h })
+            Ok(Encoder { writer, stream, audio: audio_stream, w, h })
         }
     }
 
@@ -132,6 +164,30 @@ impl Encoder {
         }
     }
 
+    /// Interleaved stereo float samples -> 16-bit PCM sample at `time` (100 ns units).
+    fn write_audio(&self, samples: &[f32], time: i64) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let len = (samples.len() * 2) as u32;
+            let buf = MFCreateMemoryBuffer(len)?;
+            let mut p: *mut u8 = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None)?;
+            let out = std::slice::from_raw_parts_mut(p as *mut i16, samples.len());
+            for (o, s) in out.iter_mut().zip(samples) {
+                *o = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            }
+            buf.Unlock()?;
+            buf.SetCurrentLength(len)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration((samples.len() / 2) as i64 * 10_000_000 / audio::RATE as i64)?;
+            self.writer.WriteSample(self.audio, &sample)
+        }
+    }
+
     fn finish(self) -> Result<()> {
         unsafe { self.writer.Finalize() }
     }
@@ -145,6 +201,10 @@ struct Grabber {
     old: HGDIOBJ,
     bits: *mut u8,
     area: Rect,
+    /// Desktop Duplication, when the area is on one monitor; GDI otherwise.
+    dupl: Option<dupl::Dupl>,
+    /// The latest screen content without the pointer (Desktop Duplication only sends changes).
+    clean: Vec<u8>,
 }
 
 impl Grabber {
@@ -167,14 +227,35 @@ impl Grabber {
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             let old = SelectObject(mem, dib.into());
-            Some(Grabber { screen, mem, dib, old, bits: bits as *mut u8, area })
+            let dupl = dupl::Dupl::new(area);
+            let mut clean = Vec::new();
+            if dupl.is_some() {
+                // Start from a normal copy; duplication only delivers frames when something changes.
+                let _ = BitBlt(mem, 0, 0, area.w, area.h, Some(screen), area.x, area.y, SRCCOPY);
+                let _ = GdiFlush();
+                clean = std::slice::from_raw_parts(bits as *const u8, (area.w * area.h * 4) as usize).to_vec();
+            }
+            Some(Grabber { screen, mem, dib, old, bits: bits as *mut u8, area, dupl, clean })
         }
     }
 
-    fn grab(&self) -> &[u8] {
+    fn grab(&mut self) -> &[u8] {
         unsafe {
             let a = self.area;
-            let _ = BitBlt(self.mem, 0, 0, a.w, a.h, Some(self.screen), a.x, a.y, SRCCOPY);
+            let len = (a.w * a.h * 4) as usize;
+            let mut used_dupl = false;
+            if let Some(d) = self.dupl.as_mut() {
+                match d.frame(&mut self.clean) {
+                    Ok(_) => {
+                        std::ptr::copy_nonoverlapping(self.clean.as_ptr(), self.bits, len);
+                        used_dupl = true;
+                    }
+                    Err(()) => self.dupl = None,
+                }
+            }
+            if !used_dupl {
+                let _ = BitBlt(self.mem, 0, 0, a.w, a.h, Some(self.screen), a.x, a.y, SRCCOPY);
+            }
             let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
             if GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 {
                 let mut ii = ICONINFO::default();
@@ -215,7 +296,42 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
     let path = video_path();
     let result = (|| {
         let enc = Encoder::new(&path, area.w as u32, area.h as u32, fps).map_err(|e| format!("Couldn't start the video encoder: {}", e.message()))?;
-        let grabber = Grabber::new(area).ok_or("Couldn't capture the screen")?;
+        let mut grabber = Grabber::new(area).ok_or("Couldn't capture the screen")?;
+        let mut sys = audio::Source::open(true);
+        let mut mic = audio::Source::open(false);
+        shared.sys_ok.store(sys.is_some(), Ordering::Relaxed);
+        shared.mic_ok.store(mic.is_some(), Ordering::Relaxed);
+        let mut audio_written: u64 = 0; // frames
+        let mut mix: Vec<f32> = Vec::new();
+        // Mix audio up to `until` (recorded seconds), keeping a little behind real time so the
+        // devices have delivered what belongs there.
+        let mut pump_audio = |until: f64, sys: &mut Option<audio::Source>, mic: &mut Option<audio::Source>, enc: &Encoder| -> std::result::Result<(), String> {
+            let sys_on = shared.sys_on.load(Ordering::Relaxed);
+            let mic_on = shared.mic_on.load(Ordering::Relaxed);
+            if let Some(s) = sys.as_mut() {
+                s.pump(sys_on);
+            }
+            if let Some(m) = mic.as_mut() {
+                m.pump(mic_on);
+            }
+            let target = (until.max(0.0) * audio::RATE as f64) as u64;
+            if target <= audio_written {
+                return Ok(());
+            }
+            let n = (target - audio_written) as usize;
+            mix.clear();
+            mix.resize(n * 2, 0.0);
+            if let (Some(s), true) = (sys.as_mut(), sys_on) {
+                s.take(n, &mut mix, 1.0);
+            }
+            if let (Some(m), true) = (mic.as_mut(), mic_on) {
+                m.take(n, &mut mix, 1.0);
+            }
+            let t = audio_written as i64 * 10_000_000 / audio::RATE as i64;
+            enc.write_audio(&mix, t).map_err(|e| format!("Audio encoding failed: {}", e.message()))?;
+            audio_written = target;
+            Ok(())
+        };
         let frame_100ns = 10_000_000 / fps as i64;
         let frame_dur = Duration::from_nanos(1_000_000_000 / fps as u64);
         let mut recorded = Duration::ZERO; // excludes pauses
@@ -225,6 +341,13 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
         while !shared.stop.load(Ordering::Relaxed) {
             let now = Instant::now();
             if shared.paused.load(Ordering::Relaxed) {
+                // Throw away audio captured while paused.
+                if let Some(s) = sys.as_mut() {
+                    s.pump(false);
+                }
+                if let Some(m) = mic.as_mut() {
+                    m.pump(false);
+                }
                 last = now;
                 std::thread::sleep(Duration::from_millis(30));
                 next_due = Instant::now();
@@ -235,9 +358,9 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
             shared.elapsed_ms.store(recorded.as_millis() as u64, Ordering::Relaxed);
             // Timestamps follow real time, so a slow frame doesn't speed the video up.
             let t = (recorded.as_nanos() / 100) as i64;
-            let t = t.max(frames * frame_100ns / 2);
             enc.write(grabber.grab(), t, frame_100ns).map_err(|e| format!("Encoding failed: {}", e.message()))?;
             frames += 1;
+            pump_audio(recorded.as_secs_f64() - 0.15, &mut sys, &mut mic, &enc)?;
             next_due += frame_dur;
             let now = Instant::now();
             if next_due > now {
@@ -246,6 +369,11 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
                 next_due = now; // fell far behind; don't try to catch up in a burst
             }
         }
+        // Flush the audio to the end of the video.
+        std::thread::sleep(Duration::from_millis(160));
+        pump_audio(recorded.as_secs_f64(), &mut sys, &mut mic, &enc)?;
+        drop(sys);
+        drop(mic);
         drop(grabber);
         if frames == 0 {
             return Err("Nothing was recorded".to_string());
@@ -268,6 +396,8 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
 
 #[derive(Clone, Copy, PartialEq)]
 enum Btn {
+    Sys,
+    Mic,
     Pause,
     Stop,
 }
@@ -283,12 +413,18 @@ struct Bar {
 }
 
 impl Bar {
-    fn buttons(&self, hwnd: HWND) -> [(Btn, D2D_RECT_F); 2] {
+    fn buttons(&self, hwnd: HWND) -> [(Btn, D2D_RECT_F); 4] {
         let s = self.scale;
         let (w, h) = win::client_size(hwnd);
         let b = 32.0 * s;
         let y = (h as f32 - b) / 2.0;
-        [(Btn::Pause, rf(w as f32 - 2.0 * b - 10.0 * s, y, b, b)), (Btn::Stop, rf(w as f32 - b - 6.0 * s, y, b, b))]
+        let x = |i: f32| w as f32 - 6.0 * s - (4.0 - i) * b - if i < 2.0 { 10.0 * s } else { 0.0 };
+        [
+            (Btn::Sys, rf(x(0.0), y, b, b)),
+            (Btn::Mic, rf(x(1.0), y, b, b)),
+            (Btn::Pause, rf(x(2.0), y, b, b)),
+            (Btn::Stop, rf(x(3.0), y, b, b)),
+        ]
     }
 
     fn btn_at(&self, hwnd: HWND, x: i32, y: i32) -> Option<Btn> {
@@ -336,6 +472,21 @@ impl Bar {
                         p.round(rf(cx + 1.5 * s, cy - 6.0 * s, 3.5 * s, 12.0 * s), 1.0 * s, t.text);
                     }
                     Btn::Stop => p.round(rf(cx - 6.0 * s, cy - 6.0 * s, 12.0 * s, 12.0 * s), 2.0 * s, rgb(0xE81123)),
+                    Btn::Sys | Btn::Mic => {
+                        let (on, ok) = if b == Btn::Sys {
+                            (self.shared.sys_on.load(Ordering::Relaxed), self.shared.sys_ok.load(Ordering::Relaxed))
+                        } else {
+                            (self.shared.mic_on.load(Ordering::Relaxed), self.shared.mic_ok.load(Ordering::Relaxed))
+                        };
+                        let col = if !ok { theme::with_alpha(t.text, 0.3) } else if on { t.accent } else { t.text_dim };
+                        if on && ok {
+                            p.round(gfx::inset(r, 2.0 * s), 4.0 * s, t.selected);
+                        }
+                        icons::draw(&p, if b == Btn::Sys { Icon::Speaker } else { Icon::Mic }, cx, cy, 16.0 * s, col);
+                        if !on || !ok {
+                            p.line(cx - 7.0 * s, cy + 7.0 * s, cx + 7.0 * s, cy - 7.0 * s, col, 1.5 * s);
+                        }
+                    }
                 }
             }
             let _ = rt.EndDraw(None, None);
@@ -396,6 +547,13 @@ impl Handler for Bar {
                             win::invalidate(hwnd);
                         }
                         Some(Btn::Stop) => self.stop(hwnd),
+                        Some(b @ (Btn::Sys | Btn::Mic)) => {
+                            let (flag, key) = if b == Btn::Sys { (&self.shared.sys_on, "RecordSystemAudio") } else { (&self.shared.mic_on, "RecordMicrophone") };
+                            let on = !flag.load(Ordering::Relaxed);
+                            flag.store(on, Ordering::Relaxed);
+                            util::reg_set_dword("Software\\Snip", key, on as u32);
+                            win::invalidate(hwnd);
+                        }
                         None => {}
                     }
                     Some(LRESULT(0))
@@ -412,7 +570,10 @@ impl Handler for Bar {
                     match r {
                         Ok(p) => {
                             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            toast::show("Recording saved", &format!("{name}  ·  click to show"), Badge::Check, Some(p));
+                            toast::show("Recording saved", &format!("{name}  ·  click to show"), Badge::Check, Some(p.clone()));
+                            if settings::get().edit_after_record {
+                                crate::vedit::open(&p);
+                            }
                         }
                         Err(e) => {
                             MessageBoxW(None, &util::hstr(&format!("The recording couldn't be saved:\n\n{e}")), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
@@ -444,9 +605,20 @@ pub fn start(area: Rect) {
     let mons = capture::monitors();
     let mon = capture::monitor_at(&mons, area.x + area.w / 2, area.y + area.h / 2);
     let s = mon.scale();
-    let shared = Arc::new(Shared { stop: AtomicBool::new(false), paused: AtomicBool::new(false), elapsed_ms: AtomicU64::new(0) });
+    // Audio choices are remembered between recordings: system sound on, microphone off at first.
+    let sys_on = util::reg_get_dword("Software\\Snip", "RecordSystemAudio").map(|v| v != 0).unwrap_or(true);
+    let mic_on = util::reg_get_dword("Software\\Snip", "RecordMicrophone").map(|v| v != 0).unwrap_or(false);
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
+        sys_on: AtomicBool::new(sys_on),
+        mic_on: AtomicBool::new(mic_on),
+        sys_ok: AtomicBool::new(true),
+        mic_ok: AtomicBool::new(true),
+        elapsed_ms: AtomicU64::new(0),
+    });
     let frame = frame::show(area);
-    let (w, h) = ((200.0 * s) as i32, (44.0 * s) as i32);
+    let (w, h) = ((290.0 * s) as i32, (44.0 * s) as i32);
     let gap = (12.0 * s) as i32;
     let x = (area.x + (area.w - w) / 2).clamp(mon.work.x + 8, mon.work.right() - w - 8);
     let y = if area.bottom() + gap + h <= mon.work.bottom() {

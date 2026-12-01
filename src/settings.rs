@@ -41,6 +41,7 @@ pub struct Settings {
     pub magnifier: bool,
     pub video_dir: PathBuf,
     pub video_fps: u32,
+    pub edit_after_record: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +66,7 @@ impl Default for Settings {
             magnifier: true,
             video_dir: util::default_video_dir(),
             video_fps: 30,
+            edit_after_record: true,
         }
     }
 }
@@ -129,6 +131,7 @@ pub fn load() {
                         }
                     }
                     "video_fps" => s.video_fps = v.parse().unwrap_or(30).clamp(10, 60),
+                    "edit_after_record" => s.edit_after_record = parse_bool(v),
                     "after_capture" => {
                         s.after_capture = if v.eq_ignore_ascii_case("clipboard") {
                             AfterCapture::Clipboard
@@ -203,6 +206,8 @@ jpg_quality = {}\r\n\
 video_folder = {}\r\n\
 ; frames per second, 10 to 60\r\n\
 video_fps = {}\r\n\
+; open the video editor when a recording stops\r\n\
+edit_after_record = {}\r\n\
 \r\n\
 [history]\r\n\
 history = {}\r\n\
@@ -227,6 +232,7 @@ theme = {}\r\n",
         s.jpg_quality,
         s.video_dir.display(),
         s.video_fps,
+        b(s.edit_after_record),
         b(s.history),
         s.history_max,
         match s.theme {
