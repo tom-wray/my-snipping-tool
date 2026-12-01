@@ -114,3 +114,16 @@ Things to know if you run Snip on a managed work laptop:
 - **No elevation.** The manifest asks for `asInvoker`, so Snip never requests admin rights.
 - **Startup is opt-in.** "Start with Windows" is off until you turn it on. It writes a single entry to `HKCU\...\Run`.
 - **Unsigned exe.** SmartScreen may warn on the first run: choose *More info → Run anyway*.
+
+## Releases
+
+Download the latest `Snip.exe` from the [Releases page](https://github.com/tom-wray/my-snipping-tool/releases/latest).
+
+To publish a new version, bump `version` in `Cargo.toml`, then tag and push:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The build workflow attaches `Snip.exe` and its SHA-256 checksum to the new release.
