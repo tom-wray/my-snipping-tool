@@ -85,6 +85,8 @@ struct Overlay {
     lasso: Vec<(f32, f32)>,
     hover_win: Option<Rect>,
     hover_btn: Option<usize>,
+    /// Cursor is anywhere over the toolbar, including the gaps between buttons.
+    in_bar: bool,
     magnifier: bool,
     done: bool,
 }
@@ -162,8 +164,9 @@ impl Overlay {
     fn update_hover(&mut self) {
         let (x, y) = self.mouse;
         self.hover_btn = self.button_rects().iter().position(|(_, r)| gfx::rect_contains(r, x as f32, y as f32));
+        self.in_bar = self.toolbar_rect().map(|r| gfx::rect_contains(&r, x as f32, y as f32)).unwrap_or(false);
         self.hover_win = None;
-        if self.hover_btn.is_some() || self.down.is_some() {
+        if self.in_bar || self.down.is_some() {
             return;
         }
         match self.mode {
@@ -340,7 +343,7 @@ impl Overlay {
             }
 
             // Crosshair guides on the monitor under the cursor while choosing an area.
-            if self.down.is_none() && matches!(self.mode, Mode::Region | Mode::Freeform) && self.hover_btn.is_none() && self.purpose != Purpose::Color {
+            if self.down.is_none() && matches!(self.mode, Mode::Region | Mode::Freeform) && !self.in_bar && self.purpose != Purpose::Color {
                 let m = self.monitor_at_client(mx, my);
                 let c = rgba(0xFFFFFF, 0.35);
                 p.line(m.x as f32, my as f32 + 0.5, m.right() as f32, my as f32 + 0.5, c, 1.0);
@@ -348,7 +351,7 @@ impl Overlay {
             }
 
             self.draw_toolbar(&p, &t);
-            if (self.magnifier || self.purpose == Purpose::Color) && self.hover_btn.is_none() {
+            if (self.magnifier || self.purpose == Purpose::Color) && !self.in_bar {
                 self.draw_magnifier(&p, &t);
             }
             self.draw_hint(&p, &t);
@@ -423,7 +426,7 @@ impl Overlay {
     }
 
     fn draw_hint(&self, p: &Painter, t: &theme::Theme) {
-        if self.down.is_some() || self.hover_btn.is_some() {
+        if self.down.is_some() || self.in_bar {
             return;
         }
         let s = self.scale();
@@ -535,7 +538,7 @@ impl Handler for Overlay {
                 }
                 WM_ERASEBKGND => Some(LRESULT(1)),
                 WM_SETCURSOR => {
-                    win::set_cursor(if self.hover_btn.is_some() { IDC_ARROW } else { IDC_CROSS });
+                    win::set_cursor(if self.in_bar { IDC_ARROW } else { IDC_CROSS });
                     Some(LRESULT(1))
                 }
                 WM_MOUSEMOVE => {
@@ -571,6 +574,9 @@ impl Handler for Overlay {
                             self.press_button(hwnd, *b);
                         }
                         return Some(LRESULT(0));
+                    }
+                    if self.in_bar {
+                        return Some(LRESULT(0)); // a click in a gap between buttons does nothing
                     }
                     if self.purpose == Purpose::Color {
                         self.pick_color(hwnd);
@@ -742,6 +748,7 @@ pub fn start(purpose: Purpose, mode: Mode) {
         lasso: vec![],
         hover_win: None,
         hover_btn: None,
+        in_bar: false,
         magnifier,
         done: false,
     };
