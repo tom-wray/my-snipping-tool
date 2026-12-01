@@ -4,7 +4,7 @@ A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
 
 - **Fast.** Snip waits in the notification area and opens a frozen-screen overlay as soon as you press the hotkey.
 - **Small.** A single exe that needs no runtime and no installer, and draws with Direct2D.
-- **Offline.** It contains no networking code, so it never uploads anything and never checks for updates.
+- **Offline.** It never uploads anything. The only network use is checking GitHub for updates, and that only happens when you ask or turn on the daily check.
 - **No admin rights.** It runs as your normal user.
 - **Multiple monitors.** It handles screens with different scaling, and a selection can span them.
 
@@ -87,6 +87,17 @@ Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
 - Double-click or press `Esc` to close.
 - Right-click for copy, save and opacity.
 
+## Installing and updating
+
+Download `Snip.exe` from the [Releases page](https://github.com/tom-wray/my-snipping-tool/releases) and run it. It offers to install itself:
+
+- **Where it goes.** It copies itself to `%LOCALAPPDATA%\Programs\Snip`, adds a Start menu shortcut and registers an entry in **Settings → Apps**. No admin rights are needed.
+- **Uninstalling.** Use **Settings → Apps** like any other app. This removes Snip, its settings and its capture history; screenshots you saved are kept.
+- **Not installing.** Choose *No* to run Snip from wherever it is. You can install it later from the tray menu.
+- **Updating.** **Check for updates…** in the tray menu downloads the newest release, checks its SHA-256, swaps the exe and restarts Snip. Turn on **Check for updates daily** to get a notice when there's a new version; it's off by default.
+
+The update check is the only part of Snip that uses the network. It only contacts `api.github.com` and GitHub's download servers, only when you ask or have turned on the daily check, and it uses the Windows proxy settings.
+
 ## Settings
 
 Settings are stored in `settings.ini` next to `Snip.exe`. Use **Edit settings** in the tray menu to open the file, then **Reload settings** to apply your changes. In the file you can:
@@ -111,7 +122,7 @@ This produces `target/release/Snip.exe`. Every push is also built on GitHub Acti
 
 Things to know if you run Snip on a managed work laptop:
 
-- **No network access.** Snip only reads the screen and writes to the clipboard and to files you choose.
+- **Network access only for updates.** Snip only contacts GitHub, and only to check for and download its own updates: when you choose *Check for updates*, or once a day if you turn that on. Everything else stays on your PC.
 - **Standard hotkeys.** Global shortcuts use `RegisterHotKey`. Snip does not install a keyboard hook, so it never sees your other keystrokes.
 - **No elevation.** The manifest asks for `asInvoker`, so Snip never requests admin rights.
 - **Startup is opt-in.** "Start with Windows" is off until you turn it on. It writes a single entry to `HKCU\...\Run`.

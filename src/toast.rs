@@ -31,6 +31,8 @@ struct Toast {
     sub: String,
     badge: Badge,
     open: Option<PathBuf>,
+    /// App command to run when the notice is clicked.
+    cmd: Option<usize>,
     scale: f32,
     rt: Option<ID2D1HwndRenderTarget>,
 }
@@ -56,12 +58,15 @@ impl Handler for Toast {
                     if let Some(p) = &self.open {
                         util::reveal_in_explorer(p);
                     }
+                    if let Some(c) = self.cmd {
+                        crate::post_command(c);
+                    }
                     let _ = DestroyWindow(hwnd);
                     Some(LRESULT(0))
                 }
                 WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
                 WM_SETCURSOR => {
-                    win::set_cursor(if self.open.is_some() { IDC_HAND } else { IDC_ARROW });
+                    win::set_cursor(if self.open.is_some() || self.cmd.is_some() { IDC_HAND } else { IDC_ARROW });
                     Some(LRESULT(1))
                 }
                 WM_DESTROY => {
@@ -122,6 +127,15 @@ impl Toast {
 
 /// Shows a notice; `open` makes it clickable to reveal that file in Explorer.
 pub fn show(text: &str, sub: &str, badge: Badge, open: Option<PathBuf>) {
+    show_ex(text, sub, badge, open, None);
+}
+
+/// A notice that runs an app command when clicked (stays up a little longer).
+pub fn show_action(text: &str, sub: &str, cmd: usize) {
+    show_ex(text, sub, Badge::Info, None, Some(cmd));
+}
+
+fn show_ex(text: &str, sub: &str, badge: Badge, open: Option<PathBuf>, cmd: Option<usize>) {
     let cur = CURRENT.with(|c| c.get());
     if !cur.0.is_null() {
         unsafe {
@@ -146,12 +160,12 @@ pub fn show(text: &str, sub: &str, badge: Badge, open: Option<PathBuf>) {
         w,
         h,
         None,
-        Toast { text: text.into(), sub: sub.into(), badge, open, scale: s, rt: None },
+        Toast { text: text.into(), sub: sub.into(), badge, open, cmd, scale: s, rt: None },
     );
     theme::style_popup(hwnd, false);
     CURRENT.with(|c| c.set(hwnd));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), TIMER, if sub.is_empty() { 1600 } else { 2600 }, None);
+        SetTimer(Some(hwnd), TIMER, if cmd.is_some() { 8000 } else if sub.is_empty() { 1600 } else { 2600 }, None);
     }
 }

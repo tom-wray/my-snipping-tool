@@ -12,6 +12,7 @@ mod editor;
 mod gfx;
 mod icons;
 mod image;
+mod install;
 mod ocr;
 mod overlay;
 mod pin;
@@ -20,6 +21,7 @@ mod scroll;
 mod settings;
 mod theme;
 mod toast;
+mod update;
 mod util;
 mod win;
 
@@ -48,6 +50,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_OCR_DONE: u32 = WM_APP + 2;
 const WM_SCROLL_DONE: u32 = WM_APP + 3;
 const WM_REMOTE: u32 = WM_APP + 4;
+const WM_UPDATE_INFO: u32 = WM_APP + 5;
+const WM_UPDATE_READY: u32 = WM_APP + 6;
 
 // Commands (tray menu ids, hotkey ids and remote commands share these).
 const CMD_REGION: usize = 1;
@@ -66,16 +70,31 @@ const CMD_RELOAD: usize = 33;
 const CMD_STARTUP: usize = 34;
 const CMD_OPEN_IMAGE: usize = 35;
 const CMD_PRTSC: usize = 36;
+const CMD_UPDATE_CHECK: usize = 37;
+const CMD_UPDATE_AUTO: usize = 38;
+const CMD_INSTALL: usize = 39;
+const CMD_UPDATE_INSTALL: usize = 41;
 const CMD_EXIT: usize = 40;
 const CMD_RECENT: usize = 100; // +index
 
 const TIMER_DELAY: usize = 1;
+const TIMER_UPDATE: usize = 2;
+const DAY_MS: u32 = 24 * 60 * 60 * 1000;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
+static MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+/// Runs an app command on the UI thread (used by clickable notices).
+pub fn post_command(cmd: usize) {
+    unsafe {
+        let _ = PostMessageW(Some(app_hwnd()), WM_REMOTE, WPARAM(cmd), LPARAM(0));
+    }
+}
 
 thread_local! {
     static DELAYED: std::cell::Cell<Purpose> = const { std::cell::Cell::new(Purpose::Capture) };
+    static PENDING_UPDATE: std::cell::RefCell<Option<update::Release>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Starts a capture of the given kind after `secs` seconds.
@@ -372,6 +391,24 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
             warn_hotkeys(&failed);
         }
         CMD_STARTUP => toggle_startup(),
+        CMD_UPDATE_CHECK => check_for_updates(true),
+        CMD_UPDATE_AUTO => {
+            let on = !auto_update_enabled();
+            util::reg_set_dword(SNIP_KEY, "AutoUpdate", on as u32);
+            unsafe {
+                if on {
+                    SetTimer(Some(hwnd), TIMER_UPDATE, 5000, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_UPDATE);
+                }
+            }
+        }
+        CMD_UPDATE_INSTALL => {
+            if let Some(r) = PENDING_UPDATE.with(|p| p.borrow_mut().take()) {
+                download_update(r);
+            }
+        }
+        CMD_INSTALL => do_install(),
         CMD_PRTSC => {
             let take = prtsc_opens_snipping_tool();
             set_prtsc_for_snipping_tool(!take);
@@ -425,6 +462,155 @@ fn open_image_dialog(hwnd: HWND) {
     }
 }
 
+// ---- Install and update -------------------------------------------------------------------------
+
+fn auto_update_enabled() -> bool {
+    util::reg_get_dword(SNIP_KEY, "AutoUpdate") == Some(1)
+}
+
+/// Hands over to another copy of Snip: frees the single-instance lock, the hotkeys and the tray
+/// icon, starts `exe` and exits.
+fn relaunch(exe: &std::path::Path, arg: &str) -> ! {
+    unsafe {
+        let hwnd = app_hwnd();
+        if !hwnd.0.is_null() {
+            for id in [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL] {
+                let _ = UnregisterHotKey(Some(hwnd), id as i32);
+            }
+            remove_tray(hwnd);
+        }
+        let m = MUTEX.swap(0, Ordering::Relaxed);
+        if m != 0 {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(m as *mut _));
+        }
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            &util::hstr("open"),
+            &util::hstr(&exe.to_string_lossy()),
+            &util::hstr(arg),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+    std::process::exit(0);
+}
+
+fn do_install() {
+    match install::install() {
+        Ok(exe) => relaunch(&exe, "--installed"),
+        Err(e) => unsafe {
+            MessageBoxW(None, &util::hstr(&e), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
+        },
+    }
+}
+
+/// First run from a download: offer to install to the fixed location.
+fn offer_install() {
+    if install::running_installed() || util::reg_get_dword(SNIP_KEY, "InstallDeclined") == Some(1) {
+        return;
+    }
+    let msg = format!(
+        "Install Snip?\n\nIt will be copied to {} and added to the Start menu, so it has a fixed home \
+         and can update itself. No admin rights are needed, and you can uninstall it from \
+         Settings > Apps.\n\nChoose No to run it from here without installing. You can still \
+         install later from the tray menu.",
+        install::install_dir().display()
+    );
+    let r = unsafe { MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+    if r == IDYES {
+        do_install();
+    } else {
+        util::reg_set_dword(SNIP_KEY, "InstallDeclined", 1);
+    }
+}
+
+fn check_for_updates(interactive: bool) {
+    if interactive {
+        toast::show("Checking for updates…", "", Badge::Info, None);
+    }
+    std::thread::spawn(move || {
+        let r = update::latest().map_err(|e| e.message().to_string());
+        let ptr = Box::into_raw(Box::new((r, interactive)));
+        unsafe {
+            let _ = PostMessageW(Some(app_hwnd()), WM_UPDATE_INFO, WPARAM(0), LPARAM(ptr as isize));
+        }
+    });
+}
+
+fn download_update(r: update::Release) {
+    toast::show(&format!("Downloading Snip {}…", r.version), "Snip will restart when it's ready", Badge::Info, None);
+    std::thread::spawn(move || {
+        let res = update::download(&r).map_err(|e| e.message().to_string());
+        let ptr = Box::into_raw(Box::new(res));
+        unsafe {
+            let _ = PostMessageW(Some(app_hwnd()), WM_UPDATE_READY, WPARAM(0), LPARAM(ptr as isize));
+        }
+    });
+}
+
+fn on_update_info(r: Result<update::Release, String>, interactive: bool) {
+    match r {
+        Ok(rel) if update::is_newer(&rel) => {
+            if interactive {
+                let msg = format!("Snip {} is available (you have {}).\n\nUpdate now? Snip will restart.", rel.version, update::VERSION);
+                let a = unsafe { MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+                if a == IDYES {
+                    download_update(rel);
+                }
+            } else {
+                toast::show_action(&format!("Snip {} is available", rel.version), "Click to update", CMD_UPDATE_INSTALL);
+                PENDING_UPDATE.with(|p| *p.borrow_mut() = Some(rel));
+            }
+        }
+        Ok(_) => {
+            if interactive {
+                toast::show("Snip is up to date", &format!("Version {}", update::VERSION), Badge::Check, None);
+            }
+        }
+        Err(e) => {
+            if interactive {
+                let msg = format!("Couldn't check for updates:\n\n{e}");
+                unsafe {
+                    MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
+                }
+            }
+        }
+    }
+}
+
+/// `Snip.exe --uninstall`, run by Settings > Apps.
+fn run_uninstall() {
+    let msg = "Uninstall Snip?\n\nThis removes Snip, its settings and its capture history. \
+               Screenshots you saved yourself are kept.";
+    let r = unsafe { MessageBoxW(None, &util::hstr(msg), &util::hstr("Uninstall Snip"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
+    if r != IDYES {
+        return;
+    }
+    unsafe {
+        // Close a running copy first.
+        if let Ok(other) = FindWindowW(&util::hstr(APP_CLASS), PCWSTR::null()) {
+            let _ = PostMessageW(Some(other), WM_REMOTE, WPARAM(CMD_EXIT), LPARAM(0));
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if FindWindowW(&util::hstr(APP_CLASS), PCWSTR::null()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    // Give Print Screen back to the Snipping Tool if Snip took it.
+    if util::reg_get_dword(SNIP_KEY, "PrintScreenAsked") == Some(1) && !prtsc_opens_snipping_tool() {
+        set_prtsc_for_snipping_tool(true);
+    }
+    install::unregister();
+    if install::running_installed() {
+        install::delete_folder_after_exit();
+    }
+    unsafe {
+        MessageBoxW(None, &util::hstr("Snip has been uninstalled."), &util::hstr("Snip"), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
 fn tray_menu(hwnd: HWND, app: &mut App) {
     let s = settings::get();
     let label = |text: &str, key: &str| if key.trim().is_empty() { text.to_string() } else { format!("{text}\t{key}") };
@@ -470,6 +656,14 @@ fn tray_menu(hwnd: HWND, app: &mut App) {
         let flags = if prtsc_opens_snipping_tool() { MF_STRING } else { MF_STRING | MF_CHECKED };
         let _ = AppendMenuW(m, flags, CMD_PRTSC, &util::hstr("Print Screen opens Snip"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(m, CMD_UPDATE_CHECK, "Check for updates…");
+        let flags = if auto_update_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(m, flags, CMD_UPDATE_AUTO, &util::hstr("Check for updates daily"));
+        if !install::running_installed() {
+            add(m, CMD_INSTALL, "Install Snip…");
+        }
+        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &util::hstr(&format!("Snip {}", update::VERSION)));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(m, CMD_EXIT, "Exit");
         let c = util::cursor_pos();
         // Required so the menu closes when clicking elsewhere.
@@ -506,6 +700,28 @@ impl Handler for App {
                 WM_TIMER if wp.0 == TIMER_DELAY => {
                     let _ = KillTimer(Some(hwnd), TIMER_DELAY);
                     overlay::start(DELAYED.with(|d| d.get()), Mode::Region);
+                    Some(LRESULT(0))
+                }
+                WM_TIMER if wp.0 == TIMER_UPDATE => {
+                    // First check shortly after start, then once a day.
+                    SetTimer(Some(hwnd), TIMER_UPDATE, DAY_MS, None);
+                    check_for_updates(false);
+                    Some(LRESULT(0))
+                }
+                WM_UPDATE_INFO => {
+                    let (r, interactive) = *Box::from_raw(lp.0 as *mut (Result<update::Release, String>, bool));
+                    on_update_info(r, interactive);
+                    Some(LRESULT(0))
+                }
+                WM_UPDATE_READY => {
+                    let r = *Box::from_raw(lp.0 as *mut Result<std::path::PathBuf, String>);
+                    match r.and_then(|p| update::swap(&p).map_err(|e| e.message().to_string())) {
+                        Ok(exe) => relaunch(&exe, "--updated"),
+                        Err(e) => {
+                            let msg = format!("The update couldn't be installed:\n\n{e}");
+                            MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
+                        }
+                    }
                     Some(LRESULT(0))
                 }
                 WM_OCR_DONE => {
@@ -569,21 +785,57 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        // One copy only; a second launch forwards its command (if any) to the running copy.
-        let _mutex = CreateMutexW(None, false, &util::hstr("Local\\SnipScreenshotTool.SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(other) = FindWindowW(&util::hstr(APP_CLASS), PCWSTR::null()) {
-                let cmd = arg_command().unwrap_or(CMD_REGION);
-                let _ = PostMessageW(Some(other), WM_REMOTE, WPARAM(cmd), LPARAM(0));
-            }
+        let first_arg = std::env::args().nth(1).unwrap_or_default().to_ascii_lowercase();
+        if first_arg == "--uninstall" {
+            run_uninstall();
             return;
         }
+        let special = first_arg == "--updated" || first_arg == "--installed";
+
+        // One copy only. A second launch forwards its command (if any) to the running copy,
+        // except a freshly downloaded copy, which takes over so it can offer to install.
+        let name = util::hstr("Local\\SnipScreenshotTool.SingleInstance");
+        let mut mutex = CreateMutexW(None, false, &name).unwrap_or_default();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(&util::hstr(APP_CLASS), PCWSTR::null()).ok();
+            let take_over = arg_command().is_none() && !install::running_installed();
+            if !take_over && !special {
+                if let Some(other) = other {
+                    let cmd = arg_command().unwrap_or(CMD_REGION);
+                    let _ = PostMessageW(Some(other), WM_REMOTE, WPARAM(cmd), LPARAM(0));
+                }
+                return;
+            }
+            // Ask the running copy to exit, then wait for the lock (an update or install
+            // hand-over releases it straight away).
+            if let (Some(other), false) = (other, special) {
+                let _ = PostMessageW(Some(other), WM_REMOTE, WPARAM(CMD_EXIT), LPARAM(0));
+            }
+            let mut free = false;
+            for _ in 0..30 {
+                let _ = windows::Win32::Foundation::CloseHandle(mutex);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                mutex = CreateMutexW(None, false, &name).unwrap_or_default();
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    free = true;
+                    break;
+                }
+            }
+            if !free {
+                return;
+            }
+        }
+        MUTEX.store(mutex.0 as isize, Ordering::Relaxed);
+        update::cleanup_old();
 
         if gfx::init().is_err() {
             MessageBoxW(None, &util::hstr("Direct2D could not be started."), &util::hstr("Snip"), MB_ICONERROR);
             return;
         }
         settings::load();
+        if !special {
+            offer_install();
+        }
 
         let app = App { taskbar_created: RegisterWindowMessageW(&util::hstr("TaskbarCreated")), recent: vec![] };
         let hwnd = win::create(APP_CLASS, WS_EX_TOOLWINDOW, WS_POPUP, "Snip", 0, 0, 0, 0, None, app);
@@ -594,6 +846,15 @@ fn main() {
         warn_hotkeys(&failed);
         if let Some(cmd) = arg_command() {
             let _ = PostMessageW(Some(hwnd), WM_REMOTE, WPARAM(cmd), LPARAM(0));
+        }
+        if first_arg == "--updated" {
+            install::refresh_registration();
+            toast::show(&format!("Updated to Snip {}", update::VERSION), "", Badge::Check, None);
+        } else if first_arg == "--installed" {
+            toast::show("Snip is installed", "Find it in the Start menu. You can delete the downloaded file.", Badge::Check, None);
+        }
+        if auto_update_enabled() {
+            SetTimer(Some(hwnd), TIMER_UPDATE, 20_000, None);
         }
 
         let mut msg = MSG::default();

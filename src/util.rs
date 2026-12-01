@@ -224,6 +224,12 @@ pub fn reg_delete_value(path: &str, name: &str) {
     }
 }
 
+pub fn reg_delete_tree(path: &str) {
+    unsafe {
+        let _ = windows::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, &hstr(path));
+    }
+}
+
 /// Opens a file, folder or URI with the shell.
 pub fn shell_open(target: &str) {
     use windows::Win32::UI::Shell::ShellExecuteW;

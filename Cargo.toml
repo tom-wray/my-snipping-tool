@@ -1,6 +1,6 @@
 [package]
 name = "snip"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "A fast, sleek screenshot tool for Windows."
 license = "MIT"
@@ -23,6 +23,8 @@ features = [
     "Storage_Streams",
     "UI_ViewManagement",
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
