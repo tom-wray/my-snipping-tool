@@ -28,6 +28,7 @@ pub struct Settings {
     pub hk_ocr: String,
     pub hk_color: String,
     pub hk_scroll: String,
+    pub hk_record: String,
     pub after_capture: AfterCapture,
     pub copy_on_capture: bool,
     pub close_editor_on_copy: bool,
@@ -38,6 +39,8 @@ pub struct Settings {
     pub history_max: usize,
     pub theme: ThemePref,
     pub magnifier: bool,
+    pub video_dir: PathBuf,
+    pub video_fps: u32,
 }
 
 impl Default for Settings {
@@ -49,6 +52,7 @@ impl Default for Settings {
             hk_ocr: "Ctrl+PrintScreen".into(),
             hk_color: "Ctrl+Shift+PrintScreen".into(),
             hk_scroll: "Ctrl+Alt+PrintScreen".into(),
+            hk_record: "Ctrl+Alt+R".into(),
             after_capture: AfterCapture::Editor,
             copy_on_capture: true,
             close_editor_on_copy: true,
@@ -59,6 +63,8 @@ impl Default for Settings {
             history_max: 100,
             theme: ThemePref::System,
             magnifier: true,
+            video_dir: util::default_video_dir(),
+            video_fps: 30,
         }
     }
 }
@@ -116,6 +122,13 @@ pub fn load() {
                     "text" => s.hk_ocr = v.into(),
                     "color_picker" => s.hk_color = v.into(),
                     "scrolling" => s.hk_scroll = v.into(),
+                    "record" => s.hk_record = v.into(),
+                    "video_folder" => {
+                        if !v.is_empty() {
+                            s.video_dir = PathBuf::from(v)
+                        }
+                    }
+                    "video_fps" => s.video_fps = v.parse().unwrap_or(30).clamp(10, 60),
                     "after_capture" => {
                         s.after_capture = if v.eq_ignore_ascii_case("clipboard") {
                             AfterCapture::Clipboard
@@ -170,6 +183,8 @@ window = {}\r\n\
 text = {}\r\n\
 color_picker = {}\r\n\
 scrolling = {}\r\n\
+; starts a recording, or stops the one in progress\r\n\
+record = {}\r\n\
 \r\n\
 [capture]\r\n\
 ; editor = open the editor after a capture; clipboard = copy and show a notice only\r\n\
@@ -184,6 +199,11 @@ save_folder = {}\r\n\
 format = {}\r\n\
 jpg_quality = {}\r\n\
 \r\n\
+[video]\r\n\
+video_folder = {}\r\n\
+; frames per second, 10 to 60\r\n\
+video_fps = {}\r\n\
+\r\n\
 [history]\r\n\
 history = {}\r\n\
 history_max = {}\r\n\
@@ -197,6 +217,7 @@ theme = {}\r\n",
         s.hk_ocr,
         s.hk_color,
         s.hk_scroll,
+        s.hk_record,
         if s.after_capture == AfterCapture::Clipboard { "clipboard" } else { "editor" },
         b(s.copy_on_capture),
         b(s.close_editor_on_copy),
@@ -204,6 +225,8 @@ theme = {}\r\n",
         s.save_dir.display(),
         s.format,
         s.jpg_quality,
+        s.video_dir.display(),
+        s.video_fps,
         b(s.history),
         s.history_max,
         match s.theme {

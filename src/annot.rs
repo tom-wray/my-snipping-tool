@@ -184,6 +184,31 @@ impl Annot {
     }
 }
 
+/// Ramer–Douglas–Peucker: drops points that are within `eps` of the line through their
+/// neighbours, which removes hand jitter so wide strokes keep a steady direction.
+pub fn simplify(pts: &[P], eps: f32) -> Vec<P> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let (a, b) = (pts[0], pts[pts.len() - 1]);
+    let (mut idx, mut far) = (0, 0.0f32);
+    for (i, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+        let d = dist_to_segment(*p, a, b);
+        if d > far {
+            far = d;
+            idx = i;
+        }
+    }
+    if far <= eps {
+        return vec![a, b];
+    }
+    let mut left = simplify(&pts[..=idx], eps);
+    let right = simplify(&pts[idx..], eps);
+    left.pop();
+    left.extend(right);
+    left
+}
+
 fn highlighter_w(weight: usize) -> f32 {
     [16.0, 24.0, 36.0][weight.min(2)]
 }
@@ -270,24 +295,23 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
                 p.ellipse_stroke((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0, c, w);
             }
             Shape::Pen(pts) => {
+                let pts = simplify(pts, 0.6);
                 if pts.len() == 1 {
                     p.ellipse(pts[0].0, pts[0].1, w / 2.0, w / 2.0, c);
-                } else if let Some(g) = gfx::smooth_path(pts) {
+                } else if let Some(g) = gfx::smooth_path(&pts) {
                     p.geom_stroke(&g, c, w, Some(&round));
                 }
             }
             Shape::Highlighter(pts) => {
                 let hc = theme::with_alpha(c, 0.42);
                 let hw = a.hw();
-                let flat = gfx::stroke_style(
-                    windows::Win32::Graphics::Direct2D::D2D1_CAP_STYLE_SQUARE,
-                    windows::Win32::Graphics::Direct2D::D2D1_LINE_JOIN_ROUND,
-                    windows::Win32::Graphics::Direct2D::D2D1_DASH_STYLE_SOLID,
-                );
+                // Smooth out hand jitter relative to the marker's width, then draw one stroke
+                // with rounded ends and joins so its edges stay steady on diagonals.
+                let pts = simplify(pts, (hw * 0.18).max(1.5));
                 if pts.len() == 1 {
-                    p.fill(gfx::rf(pts[0].0 - hw / 2.0, pts[0].1 - hw / 2.0, hw, hw), hc);
-                } else if let Some(g) = gfx::smooth_path(pts) {
-                    p.geom_stroke(&g, hc, hw, Some(&flat));
+                    p.ellipse(pts[0].0, pts[0].1, hw / 2.0, hw / 2.0, hc);
+                } else if let Some(g) = gfx::smooth_path(&pts) {
+                    p.geom_stroke(&g, hc, hw, Some(&round));
                 }
             }
             Shape::Text { at, text } => {
@@ -341,4 +365,19 @@ fn draw_arrow(p: &Painter, s: P, e: P, c: D2D1_COLOR_F, w: f32) {
         p.geom_stroke(&g, c, (w * 0.5).max(1.0), Some(&gfx::round_style()));
     }
     let _ = pt;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simplify_removes_jitter() {
+        // A diagonal stroke with ±1px wobble collapses to its two ends.
+        let pts: Vec<P> = (0..50).map(|i| (i as f32 * 2.0, i as f32 * 2.0 + if i % 2 == 0 { 1.0 } else { -1.0 })).collect();
+        assert_eq!(simplify(&pts, 2.0).len(), 2);
+        // A real corner survives.
+        let corner = vec![(0.0, 0.0), (50.0, 0.0), (50.0, 50.0)];
+        assert_eq!(simplify(&corner, 2.0).len(), 3);
+    }
 }

@@ -129,6 +129,12 @@ pub fn default_save_dir() -> PathBuf {
     base.join("Pictures").join("Screenshots")
 }
 
+/// `%USERPROFILE%\\Videos\\Screen Recordings`, where Windows' own recorder saves.
+pub fn default_video_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(exe_dir);
+    base.join("Videos").join("Screen Recordings")
+}
+
 pub fn reg_get_dword(path: &str, name: &str) -> Option<u32> {
     let mut v: u32 = 0;
     let mut size = 4u32;

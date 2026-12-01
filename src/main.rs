@@ -8,7 +8,9 @@
 mod annot;
 mod capture;
 mod clipboard;
+mod countdown;
 mod editor;
+mod frame;
 mod gfx;
 mod icons;
 mod image;
@@ -16,6 +18,7 @@ mod install;
 mod ocr;
 mod overlay;
 mod pin;
+mod record;
 mod save;
 mod scroll;
 mod settings;
@@ -60,6 +63,7 @@ const CMD_WINDOW: usize = 3;
 const CMD_TEXT: usize = 4;
 const CMD_COLOR: usize = 5;
 const CMD_SCROLL: usize = 6;
+const CMD_RECORD: usize = 7;
 const CMD_DELAY3: usize = 20;
 const CMD_DELAY5: usize = 21;
 const CMD_DELAY10: usize = 22;
@@ -77,7 +81,6 @@ const CMD_UPDATE_INSTALL: usize = 41;
 const CMD_EXIT: usize = 40;
 const CMD_RECENT: usize = 100; // +index
 
-const TIMER_DELAY: usize = 1;
 const TIMER_UPDATE: usize = 2;
 const DAY_MS: u32 = 24 * 60 * 60 * 1000;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -93,17 +96,12 @@ pub fn post_command(cmd: usize) {
 }
 
 thread_local! {
-    static DELAYED: std::cell::Cell<Purpose> = const { std::cell::Cell::new(Purpose::Capture) };
     static PENDING_UPDATE: std::cell::RefCell<Option<update::Release>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Starts a capture of the given kind after `secs` seconds.
+/// Opens the overlay with a timer: choose the area, then it's captured after `secs` seconds.
 pub fn start_delayed(secs: u32, purpose: Purpose) {
-    DELAYED.with(|d| d.set(purpose));
-    toast::show(&format!("Capturing in {secs} seconds"), "", Badge::Info, None);
-    unsafe {
-        SetTimer(Some(app_hwnd()), TIMER_DELAY, secs * 1000, None);
-    }
+    overlay::start_timed(purpose, Mode::Region, Some(secs));
 }
 
 fn app_hwnd() -> HWND {
@@ -190,6 +188,7 @@ fn register_hotkeys(hwnd: HWND) -> Vec<String> {
         (CMD_TEXT, &s.hk_ocr),
         (CMD_COLOR, &s.hk_color),
         (CMD_SCROLL, &s.hk_scroll),
+        (CMD_RECORD, &s.hk_record),
     ] {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id as i32);
@@ -251,7 +250,7 @@ fn set_prtsc_for_snipping_tool(on: bool) {
 
 fn uses_prtsc() -> bool {
     let s = settings::get();
-    [&s.hk_region, &s.hk_screen, &s.hk_window, &s.hk_ocr, &s.hk_color, &s.hk_scroll]
+    [&s.hk_region, &s.hk_screen, &s.hk_window, &s.hk_ocr, &s.hk_color, &s.hk_scroll, &s.hk_record]
         .iter()
         .filter_map(|h| parse_hotkey(h))
         .any(|(_, vk)| vk == VK_SNAPSHOT.0 as u32)
@@ -315,6 +314,7 @@ pub fn on_selection(purpose: Purpose, sel: Selection) {
                 }
             });
         }
+        Purpose::Record => record::start(sel.rect),
         Purpose::Color => {}
     }
 }
@@ -357,6 +357,13 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
         CMD_TEXT => overlay::start(Purpose::Text, Mode::Region),
         CMD_COLOR => overlay::start(Purpose::Color, Mode::Region),
         CMD_SCROLL => overlay::start(Purpose::Scroll, Mode::Region),
+        CMD_RECORD => {
+            if record::is_active() {
+                record::stop();
+            } else {
+                overlay::start(Purpose::Record, Mode::Region);
+            }
+        }
         CMD_DELAY3 | CMD_DELAY5 | CMD_DELAY10 => {
             let secs = match cmd {
                 CMD_DELAY3 => 3,
@@ -474,7 +481,7 @@ fn relaunch(exe: &std::path::Path, arg: &str) -> ! {
     unsafe {
         let hwnd = app_hwnd();
         if !hwnd.0.is_null() {
-            for id in [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL] {
+            for id in [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL, CMD_RECORD] {
                 let _ = UnregisterHotKey(Some(hwnd), id as i32);
             }
             remove_tray(hwnd);
@@ -623,11 +630,16 @@ fn tray_menu(hwnd: HWND, app: &mut App) {
         add(m, CMD_WINDOW, &label("Capture window", &s.hk_window));
         add(m, CMD_SCREEN, &label("Capture full screen", &s.hk_screen));
         add(m, CMD_SCROLL, &label("Scrolling capture", &s.hk_scroll));
+        if record::is_active() {
+            add(m, CMD_RECORD, &label("Stop recording", &s.hk_record));
+        } else {
+            add(m, CMD_RECORD, &label("Record video", &s.hk_record));
+        }
         if let Ok(delay) = CreatePopupMenu() {
-            add(delay, CMD_DELAY3, "In 3 seconds");
-            add(delay, CMD_DELAY5, "In 5 seconds");
-            add(delay, CMD_DELAY10, "In 10 seconds");
-            let _ = AppendMenuW(m, MF_POPUP, delay.0 as usize, &util::hstr("Delayed capture"));
+            add(delay, CMD_DELAY3, "3 second timer");
+            add(delay, CMD_DELAY5, "5 second timer");
+            add(delay, CMD_DELAY10, "10 second timer");
+            let _ = AppendMenuW(m, MF_POPUP, delay.0 as usize, &util::hstr("Timed capture"));
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(m, CMD_TEXT, &label("Copy text from screen", &s.hk_ocr));
@@ -695,11 +707,6 @@ impl Handler for App {
                         WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd, self),
                         _ => {}
                     }
-                    Some(LRESULT(0))
-                }
-                WM_TIMER if wp.0 == TIMER_DELAY => {
-                    let _ = KillTimer(Some(hwnd), TIMER_DELAY);
-                    overlay::start(DELAYED.with(|d| d.get()), Mode::Region);
                     Some(LRESULT(0))
                 }
                 WM_TIMER if wp.0 == TIMER_UPDATE => {
@@ -774,6 +781,7 @@ fn arg_command() -> Option<usize> {
         "text" | "ocr" => CMD_TEXT,
         "color" | "colour" => CMD_COLOR,
         "scroll" => CMD_SCROLL,
+        "record" => CMD_RECORD,
         "settings" => CMD_SETTINGS,
         "exit" | "quit" => CMD_EXIT,
         _ => return None,

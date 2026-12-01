@@ -18,6 +18,7 @@ A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
 | `Ctrl+PrtSc` | Copy text from the screen (OCR) |
 | `Ctrl+Shift+PrtSc` | Pick a colour (copies the hex code) |
 | `Ctrl+Alt+PrtSc` | Scrolling capture |
+| `Ctrl+Alt+R` | Record the screen to MP4 (press again to stop) |
 
 Clicking the tray icon also captures an area. Right-click it for delayed capture, recent captures, settings and more.
 
@@ -26,7 +27,7 @@ Clicking the tray icon also captures an area. Right-click it for delayed capture
 ### In the overlay
 
 - `R` Rectangle, `F` Freeform, `W` Window, `S` Screen, `A` all screens.
-- The dropdown next to the mode buttons switches the capture type (screenshot, copy text, pick a colour, scrolling capture) and starts a 3, 5 or 10 second timer. The keys `X` (screenshot), `T` (text), `P` (colour) and `L` (scrolling) switch the type too.
+- The dropdown next to the mode buttons switches the capture type (screenshot, record video, copy text, pick a colour, scrolling capture) and sets a 3, 5 or 10 second timer. With a timer on, choose the area first, then get the screen ready (open a menu, hover a button); a countdown shows next to the area and it's captured live when it reaches zero. `X` (screenshot), `V` (video), `T` (text), `P` (colour) and `L` (scrolling) switch the type too.
 - Hold `Ctrl` while finishing a selection (releasing the drag or clicking a window or screen) to just copy it to the clipboard without opening the editor.
 - Arrow keys move the cursor by one pixel.
 - `C` copies the colour under the cursor and `M` turns the magnifier on or off.
@@ -79,6 +80,12 @@ Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
 | `Ctrl+0` | Fit the image to the window |
 | `Ctrl+1` | Zoom to 100% |
 | `Space`+drag or middle-drag | Pan |
+
+### Recording
+
+Choose **Record video** in the overlay dropdown, the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen. A frame marks the area and a small bar shows the time, with pause and stop buttons. The frame and bar aren't recorded. Stop with the bar, the tray menu or `Ctrl+Alt+R`.
+
+Recordings are saved as MP4 (H.264, using the PC's hardware encoder when there is one) to `Videos\Screen Recordings`, which you can change in the settings along with the frame rate. Audio and a video editor are coming next.
 
 ### Pinned captures
 

@@ -33,6 +33,8 @@ pub enum Purpose {
     Color,
     /// Pick the area for a scrolling capture.
     Scroll,
+    /// Pick the area for a screen recording.
+    Record,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,8 +82,12 @@ enum MenuItem {
     Delay(u32),
 }
 
-const MENU: [MenuItem; 7] = [
+/// Rows before this index are capture types; the rest are timers.
+const MENU_TYPES: usize = 5;
+
+const MENU: [MenuItem; 8] = [
     MenuItem::Purpose(Purpose::Capture),
+    MenuItem::Purpose(Purpose::Record),
     MenuItem::Purpose(Purpose::Text),
     MenuItem::Purpose(Purpose::Color),
     MenuItem::Purpose(Purpose::Scroll),
@@ -96,6 +102,7 @@ fn purpose_icon(p: Purpose) -> Icon {
         Purpose::Text => Icon::Ocr,
         Purpose::Color => Icon::Eyedropper,
         Purpose::Scroll => Icon::Scroll,
+        Purpose::Record => Icon::Record,
     }
 }
 
@@ -119,6 +126,8 @@ struct Overlay {
     in_bar: bool,
     menu_open: bool,
     menu_hover: Option<usize>,
+    /// Timer: capture this many seconds after the area is chosen.
+    delay: Option<u32>,
     magnifier: bool,
     done: bool,
 }
@@ -140,6 +149,7 @@ impl Overlay {
             Purpose::Capture => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen), Btn::AllScreens],
             Purpose::Text => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen)],
             Purpose::Scroll => vec![Btn::Mode(Region), Btn::Mode(Window)],
+            Purpose::Record => vec![Btn::Mode(Region), Btn::Mode(Window), Btn::Mode(Screen)],
             Purpose::Color => vec![],
         };
         v.push(Btn::Menu);
@@ -178,7 +188,7 @@ impl Overlay {
         let mut y = top + 4.0 * s;
         let mut rows = vec![];
         for (i, it) in MENU.iter().enumerate() {
-            if i == 4 {
+            if i == MENU_TYPES {
                 y += sep;
             }
             rows.push((*it, rf(x + 4.0 * s, y, w - 8.0 * s, row)));
@@ -272,14 +282,29 @@ impl Overlay {
         if r.w < 2 || r.h < 2 {
             return;
         }
+        let local = lasso.map(|poly| poly.iter().map(|&(x, y)| (x - r.x as f32, y - r.y as f32)).collect::<Vec<_>>());
+        let area = r.offset(self.origin.0, self.origin.1);
+        let flip = win::ctrl();
+        let purpose = self.purpose;
+        if let Some(secs) = self.delay.filter(|_| purpose != Purpose::Color) {
+            // Timed: the area is captured live when the countdown ends.
+            self.close(hwnd);
+            crate::countdown::start(secs, purpose, area, local, flip);
+            return;
+        }
+        if purpose == Purpose::Record {
+            // Recording needs the live screen, not the frozen one.
+            self.close(hwnd);
+            crate::on_selection(purpose, Selection { image: Image::new(0, 0), flip, rect: area });
+            return;
+        }
         let mut image = self.shot.crop(r);
-        if let Some(poly) = lasso {
-            let local: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - r.x as f32, y - r.y as f32)).collect();
+        if let Some(local) = local {
             image.mask_polygon(&local);
         }
-        let sel = Selection { image, flip: win::ctrl(), rect: r.offset(self.origin.0, self.origin.1) };
+        let sel = Selection { image, flip, rect: area };
         self.close(hwnd);
-        crate::on_selection(self.purpose, sel);
+        crate::on_selection(purpose, sel);
     }
 
     fn close(&mut self, hwnd: HWND) {
@@ -326,9 +351,12 @@ impl Overlay {
         match it {
             MenuItem::Purpose(p) => self.set_purpose(hwnd, p),
             MenuItem::Delay(secs) => {
-                let p = self.purpose;
-                self.close(hwnd);
-                crate::start_delayed(secs, p);
+                if self.purpose != Purpose::Color {
+                    self.delay = if self.delay == Some(secs) { None } else { Some(secs) };
+                    self.menu_open = false;
+                    self.update_hover();
+                    win::invalidate(hwnd);
+                }
             }
         }
     }
@@ -495,6 +523,12 @@ impl Overlay {
                 let cy = (r.top + r.bottom) / 2.0;
                 icons::draw(p, purpose_icon(self.purpose), r.left + 20.0 * s, cy, 16.0 * s, t.text);
                 icons::draw(p, Icon::ChevronDown, r.right - 15.0 * s, cy, 10.0 * s, t.text_dim);
+                if let Some(d) = self.delay {
+                    // A small badge showing the timer is on.
+                    let (bx, by, br) = (r.left + 29.0 * s, r.top + 10.0 * s, 7.5 * s);
+                    p.ellipse(bx, by, br, br, t.accent);
+                    p.text(&d.to_string(), rf(bx - br, by - br, 2.0 * br, 2.0 * br), 9.5 * s, 700, t.on_accent, Align::Center);
+                }
                 continue;
             }
             let icon = match b {
@@ -550,9 +584,14 @@ impl Overlay {
                 MenuItem::Purpose(Purpose::Text) => (Icon::Ocr, "Copy text".to_string(), st.hk_ocr.clone()),
                 MenuItem::Purpose(Purpose::Color) => (Icon::Eyedropper, "Pick a colour".to_string(), st.hk_color.clone()),
                 MenuItem::Purpose(Purpose::Scroll) => (Icon::Scroll, "Scrolling capture".to_string(), st.hk_scroll.clone()),
-                MenuItem::Delay(n) => (Icon::Timer, format!("Capture in {n} seconds"), String::new()),
+                MenuItem::Purpose(Purpose::Record) => (Icon::Record, "Record video".to_string(), st.hk_record.clone()),
+                MenuItem::Delay(n) => (Icon::Timer, format!("{n} second timer"), String::new()),
             };
-            let current = matches!(it, MenuItem::Purpose(pp) if *pp == self.purpose);
+            let current = match it {
+                MenuItem::Purpose(pp) => *pp == self.purpose,
+                MenuItem::Delay(n) => self.delay == Some(*n),
+            };
+            let disabled = matches!(it, MenuItem::Delay(_)) && self.purpose == Purpose::Color;
             if current {
                 p.round(*r, 4.0 * s, t.selected);
                 p.round(rf(r.left, r.top + 10.0 * s, 3.0 * s, r.bottom - r.top - 20.0 * s), 1.5 * s, t.accent);
@@ -560,10 +599,14 @@ impl Overlay {
                 p.round(*r, 4.0 * s, t.hover);
             }
             let cy = (r.top + r.bottom) / 2.0;
-            icons::draw(p, icon, r.left + 20.0 * s, cy, 16.0 * s, if current { t.accent } else { t.text });
-            p.text(&label, rf(r.left + 40.0 * s, r.top, 150.0 * s, r.bottom - r.top), 13.0 * s, 400, t.text, Align::Left);
+            let fg = if disabled { theme::with_alpha(t.text, 0.35) } else { t.text };
+            icons::draw(p, icon, r.left + 20.0 * s, cy, 16.0 * s, if current { t.accent } else { fg });
+            p.text(&label, rf(r.left + 40.0 * s, r.top, 150.0 * s, r.bottom - r.top), 13.0 * s, 400, fg, Align::Left);
+            if current && matches!(it, MenuItem::Delay(_)) {
+                icons::draw(p, Icon::Check, r.right - 18.0 * s, cy, 14.0 * s, t.accent);
+            }
             p.text(&key, rf(r.right - 120.0 * s, r.top, 110.0 * s, r.bottom - r.top), 11.5 * s, 400, t.text_dim, Align::Right);
-            if i == 3 {
+            if i + 1 == MENU_TYPES {
                 let y = r.bottom + 4.5 * s;
                 p.line(panel.left + 1.0, y, panel.right - 1.0, y, t.divider, 1.0);
             }
@@ -575,14 +618,25 @@ impl Overlay {
             return;
         }
         let s = self.scale();
-        let hint = match (self.purpose, self.mode) {
+        let base = match (self.purpose, self.mode) {
             (Purpose::Color, _) => "Click to copy a colour  ·  C copies  ·  arrow keys nudge  ·  Esc cancels",
             (Purpose::Scroll, _) => "Select the area to scroll  ·  Esc cancels",
             (Purpose::Text, _) => "Select the text to copy  ·  Esc cancels",
+            (Purpose::Record, Mode::Window) => "Click the window to record  ·  Esc cancels",
+            (Purpose::Record, Mode::Screen) => "Click the screen to record  ·  Esc cancels",
+            (Purpose::Record, _) => "Select the area to record  ·  Esc cancels",
             (_, Mode::Region) => "Drag to select  ·  click a window  ·  hold Ctrl to just copy  ·  Esc cancels",
             (_, Mode::Freeform) => "Draw around what you want  ·  hold Ctrl to just copy  ·  Esc cancels",
             (_, Mode::Window) => "Click a window  ·  hold Ctrl to just copy  ·  Esc cancels",
             (_, Mode::Screen) => "Click a screen  ·  hold Ctrl to just copy  ·  Esc cancels",
+        };
+        let timed;
+        let hint = match self.delay {
+            Some(d) if self.purpose != Purpose::Color => {
+                timed = format!("{d} s timer: choose the area, then get it ready  ·  {base}");
+                timed.as_str()
+            }
+            _ => base,
         };
         let (tw, _) = gfx::measure(hint, 12.0 * s, 400);
         let w = tw + 24.0 * s;
@@ -857,6 +911,7 @@ impl Handler for Overlay {
                                 'T' => self.set_purpose(hwnd, Purpose::Text),
                                 'P' => self.set_purpose(hwnd, Purpose::Color),
                                 'L' => self.set_purpose(hwnd, Purpose::Scroll),
+                                'V' => self.set_purpose(hwnd, Purpose::Record),
                                 'X' => self.set_purpose(hwnd, Purpose::Capture),
                                 'M' => {
                                     self.magnifier = !self.magnifier;
@@ -886,6 +941,11 @@ impl Handler for Overlay {
 
 /// Freezes the screen and opens the overlay.
 pub fn start(purpose: Purpose, mode: Mode) {
+    start_timed(purpose, mode, None);
+}
+
+/// Opens the overlay with a timer already set.
+pub fn start_timed(purpose: Purpose, mode: Mode, delay: Option<u32>) {
     if is_active() {
         return;
     }
@@ -916,6 +976,7 @@ pub fn start(purpose: Purpose, mode: Mode) {
         in_bar: false,
         menu_open: false,
         menu_hover: None,
+        delay,
         magnifier,
         done: false,
     };

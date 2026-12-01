@@ -37,6 +37,7 @@ pub enum Icon {
     Camera,
     Timer,
     ChevronDown,
+    Record,
 }
 
 /// Draws `icon` centred on (cx, cy) in a `size`-pixel box.
@@ -210,5 +211,10 @@ pub fn draw(p: &Painter, icon: Icon, cx: f32, cy: f32, size: f32, c: D2D1_COLOR_
             line(6.5, 1.5, 9.5, 1.5);
         }
         Icon::ChevronDown => poly(&[(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)], false),
+        Icon::Record => {
+            let (x, y) = m(8.0, 8.0);
+            p.ellipse_stroke(x, y, 6.25 * s, 6.25 * s, c, w);
+            p.ellipse(x, y, 3.25 * s, 3.25 * s, crate::theme::rgb(0xE81123));
+        }
     }
 }
