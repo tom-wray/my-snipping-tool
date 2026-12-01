@@ -10,8 +10,8 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, UpdateWindow, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -47,6 +47,8 @@ pub enum Mode {
 
 pub struct Selection {
     pub image: Image,
+    /// The window that was clicked to make this selection (as a raw handle), or 0.
+    pub window: isize,
     /// Ctrl was held when the selection was made: do the opposite of the after-capture
     /// setting (by default, copy to the clipboard without opening the editor).
     pub flip: bool,
@@ -56,6 +58,18 @@ pub struct Selection {
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// The overlay window is kept (hidden) between captures so it appears instantly.
+    static WINDOW: Cell<isize> = const { Cell::new(0) };
+}
+
+const WM_RESET: u32 = WM_APP + 20;
+
+/// Which part of an adjustable selection is being dragged.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Handle {
+    Move,
+    /// Edges: (left, top, right, bottom) flags.
+    Edge(bool, bool, bool, bool),
 }
 
 pub fn is_active() -> bool {
@@ -130,6 +144,18 @@ struct Overlay {
     delay: Option<u32>,
     magnifier: bool,
     done: bool,
+    /// The selection is waiting to be adjusted and confirmed.
+    adjust: bool,
+    /// Dragging a handle: which one, where the drag started, the rect at that moment.
+    edit: Option<(Handle, (i32, i32), Rect)>,
+    /// New screenshot that still has to be uploaded to the GPU.
+    tiles_dirty: bool,
+    /// Handle of the window chosen by clicking it (for recording that follows it).
+    picked: Option<isize>,
+    /// When the hotkey was handled, and how long the screen copy took (for the log).
+    started: std::time::Instant,
+    grab_ms: f64,
+    logged: bool,
 }
 
 const TILE: i32 = 4096;
@@ -244,6 +270,11 @@ impl Overlay {
         self.wins.iter().find(|w| w.rect.contains(vx, vy)).map(|w| self.to_client(w.rect))
     }
 
+    fn window_handle_at(&self, x: i32, y: i32) -> Option<isize> {
+        let (vx, vy) = (x + self.origin.0, y + self.origin.1);
+        self.wins.iter().find(|w| w.rect.contains(vx, vy)).map(|w| w.hwnd.0 as isize)
+    }
+
     fn monitor_at_client(&self, x: i32, y: i32) -> Rect {
         let m = capture::monitor_at(&self.mons, x + self.origin.0, y + self.origin.1);
         self.to_client(m.rect)
@@ -289,20 +320,20 @@ impl Overlay {
         if let Some(secs) = self.delay.filter(|_| purpose != Purpose::Color) {
             // Timed: the area is captured live when the countdown ends.
             self.close(hwnd);
-            crate::countdown::start(secs, purpose, area, local, flip);
+            crate::countdown::start(secs, purpose, area, local, flip, self.picked.take().unwrap_or(0));
             return;
         }
         if purpose == Purpose::Record {
             // Recording needs the live screen, not the frozen one.
             self.close(hwnd);
-            crate::on_selection(purpose, Selection { image: Image::new(0, 0), flip, rect: area });
+            crate::on_selection(purpose, Selection { image: Image::new(0, 0), flip, rect: area, window: self.picked.take().unwrap_or(0) });
             return;
         }
         let mut image = self.shot.crop(r);
         if let Some(local) = local {
             image.mask_polygon(&local);
         }
-        let sel = Selection { image, flip, rect: area };
+        let sel = Selection { image, flip, rect: area, window: self.picked.take().unwrap_or(0) };
         self.close(hwnd);
         crate::on_selection(purpose, sel);
     }
@@ -312,10 +343,72 @@ impl Overlay {
             return;
         }
         self.done = true;
+        self.adjust = false;
+        self.edit = None;
         unsafe {
             let _ = ReleaseCapture();
             let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = DestroyWindow(hwnd);
+        }
+        ACTIVE.with(|a| a.set(false));
+        // Keep the window and GPU resources for next time, but not the screenshot.
+        self.shot = Image::new(0, 0);
+        self.wins.clear();
+    }
+
+    /// Adjustable-selection handle under (x, y).
+    fn handle_at(&self, x: i32, y: i32) -> Option<Handle> {
+        let r = self.sel?;
+        let g = (8.0 * self.scale()) as i32;
+        let near = |a: i32, b: i32| (a - b).abs() <= g;
+        let inside_x = x >= r.x - g && x <= r.right() + g;
+        let inside_y = y >= r.y - g && y <= r.bottom() + g;
+        if !(inside_x && inside_y) {
+            return None;
+        }
+        let (l, t, rt, b) = (near(x, r.x), near(y, r.y), near(x, r.right()), near(y, r.bottom()));
+        if l || t || rt || b {
+            return Some(Handle::Edge(l, t, rt && !l, b && !t));
+        }
+        if r.contains(x, y) {
+            return Some(Handle::Move);
+        }
+        None
+    }
+
+    /// The confirm and cancel buttons shown next to an adjustable selection.
+    fn adjust_buttons(&self) -> Option<(D2D_RECT_F, D2D_RECT_F)> {
+        if !self.adjust {
+            return None;
+        }
+        let r = self.sel?;
+        let s = self.scale();
+        let (bw, bh, gap) = (100.0 * s, 32.0 * s, 8.0 * s);
+        let total = bw + bh + gap;
+        let mut x = r.right() as f32 - total;
+        let mut y = r.bottom() as f32 + 10.0 * s;
+        if y + bh > self.shot.h as f32 - 4.0 {
+            y = r.bottom() as f32 - bh - 10.0 * s;
+            x -= 10.0 * s;
+        }
+        x = x.max(4.0);
+        Some((rf(x, y, bw, bh), rf(x + bw + gap, y, bh, bh)))
+    }
+
+    fn adjust_cursor(&self, x: i32, y: i32) -> windows::core::PCWSTR {
+        match self.handle_at(x, y) {
+            Some(Handle::Move) => IDC_SIZEALL,
+            Some(Handle::Edge(l, t, r, b)) => match (l || r, t || b) {
+                (true, true) => {
+                    if (l && t) || (r && b) {
+                        IDC_SIZENWSE
+                    } else {
+                        IDC_SIZENESW
+                    }
+                }
+                (true, false) => IDC_SIZEWE,
+                _ => IDC_SIZENS,
+            },
+            None => IDC_CROSS,
         }
     }
 
@@ -362,44 +455,63 @@ impl Overlay {
     }
 
     fn ensure_target(&mut self, hwnd: HWND) {
-        if self.rt.is_some() {
+        let (w, h) = win::client_size(hwnd);
+        if self.rt.is_none() {
+            let Ok(rt) = gfx::hwnd_target(hwnd, w as u32, h as u32) else { return };
+            self.rt = Some(rt);
+            self.tiles.clear();
+            self.tiles_dirty = true;
+        }
+        if !self.tiles_dirty || self.shot.w == 0 {
             return;
         }
-        let Ok(rt) = gfx::hwnd_target(hwnd, self.shot.w as u32, self.shot.h as u32) else { return };
+        self.tiles_dirty = false;
+        let rt = self.rt.clone().unwrap();
+        unsafe {
+            let ps = rt.GetPixelSize();
+            if ps.width != w as u32 || ps.height != h as u32 {
+                let _ = rt.Resize(&D2D_SIZE_U { width: w as u32, height: h as u32 });
+            }
+        }
         // Upload the frozen screen in tiles so very large desktops stay under the GPU's
-        // maximum texture size.
-        let mut tiles = vec![];
+        // maximum texture size. Same-sized tiles from last time are reused.
+        let mut want = vec![];
         let mut ty = 0;
         while ty < self.shot.h {
             let mut tx = 0;
             let th = TILE.min(self.shot.h - ty);
             while tx < self.shot.w {
-                let tw = TILE.min(self.shot.w - tx);
-                let off = ((ty * self.shot.w + tx) * 4) as usize;
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                if let Ok(bmp) = unsafe {
-                    rt.CreateBitmap(
-                        D2D_SIZE_U { width: tw as u32, height: th as u32 },
-                        Some(self.shot.px[off..].as_ptr() as *const _),
-                        self.shot.stride() as u32,
-                        &props,
-                    )
-                } {
-                    tiles.push(Tile { rect: Rect::new(tx, ty, tw, th), bmp });
-                }
+                want.push(Rect::new(tx, ty, TILE.min(self.shot.w - tx), th));
                 tx += TILE;
             }
             ty += TILE;
         }
-        self.tiles = tiles;
-        self.rt = Some(rt);
+        let reuse = self.tiles.len() == want.len() && self.tiles.iter().zip(&want).all(|(t, r)| t.rect == *r);
+        if !reuse {
+            self.tiles.clear();
+        }
+        for (i, r) in want.iter().enumerate() {
+            let off = ((r.y * self.shot.w + r.x) * 4) as usize;
+            let src = self.shot.px[off..].as_ptr() as *const std::ffi::c_void;
+            let pitch = self.shot.stride() as u32;
+            unsafe {
+                if reuse {
+                    let _ = self.tiles[i].bmp.CopyFromMemory(None, src, pitch);
+                } else {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: r.w as u32, height: r.h as u32 }, Some(src), pitch, &props) {
+                        self.tiles.push(Tile { rect: *r, bmp });
+                    }
+                }
+            }
+        }
     }
 
     fn draw_shot(&self, rt: &ID2D1RenderTarget, opacity: f32) {
@@ -472,8 +584,18 @@ impl Overlay {
                 p.text(&label, rf(lx, ly, lw, lh), 12.0 * s, 600, theme::rgb(0xFFFFFF), Align::Center);
             }
 
+            // Confirm / cancel buttons for an adjustable selection.
+            if let Some((ok, cancel)) = self.adjust_buttons() {
+                let hover = |r: &D2D_RECT_F| gfx::rect_contains(r, mx as f32, my as f32);
+                p.panel(ok, 6.0 * s, if hover(&ok) { theme::with_alpha(t.accent, 0.9) } else { t.accent }, rgba(0, 0.0), 6.0 * s);
+                icons::draw(&p, Icon::Check, ok.left + 18.0 * s, (ok.top + ok.bottom) / 2.0, 14.0 * s, t.on_accent);
+                p.text("Capture", rf(ok.left + 30.0 * s, ok.top, ok.right - ok.left - 36.0 * s, ok.bottom - ok.top), 13.0 * s, 600, t.on_accent, Align::Center);
+                p.panel(cancel, 6.0 * s, if hover(&cancel) { t.hover } else { t.surface }, t.surface_border, 6.0 * s);
+                icons::draw(&p, Icon::Close, (cancel.left + cancel.right) / 2.0, (cancel.top + cancel.bottom) / 2.0, 12.0 * s, t.text);
+            }
+
             // Crosshair guides on the monitor under the cursor while choosing an area.
-            if self.down.is_none() && matches!(self.mode, Mode::Region | Mode::Freeform) && !self.in_bar && self.purpose != Purpose::Color {
+            if self.down.is_none() && !self.adjust && matches!(self.mode, Mode::Region | Mode::Freeform) && !self.in_bar && self.purpose != Purpose::Color {
                 let m = self.monitor_at_client(mx, my);
                 let c = rgba(0xFFFFFF, 0.35);
                 p.line(m.x as f32, my as f32 + 0.5, m.right() as f32, my as f32 + 0.5, c, 1.0);
@@ -481,14 +603,26 @@ impl Overlay {
             }
 
             self.draw_toolbar(&p, &t);
-            if (self.magnifier || self.purpose == Purpose::Color) && !self.in_bar {
+            let magnify = !self.in_bar && (!self.adjust || matches!(self.edit, Some((Handle::Edge(..), _, _))));
+            if (self.magnifier || self.purpose == Purpose::Color) && magnify {
                 self.draw_magnifier(&p, &t);
             }
             self.draw_hint(&p, &t);
             self.draw_menu(&p, &t);
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
+                self.tiles.clear();
             }
+        }
+        if !self.logged {
+            self.logged = true;
+            crate::info!(
+                "overlay drawn {:.0} ms after the hotkey (screen copy {:.0} ms, {}x{})",
+                self.started.elapsed().as_secs_f64() * 1000.0,
+                self.grab_ms,
+                self.shot.w,
+                self.shot.h
+            );
         }
     }
 
@@ -614,11 +748,12 @@ impl Overlay {
     }
 
     fn draw_hint(&self, p: &Painter, t: &theme::Theme) {
-        if self.down.is_some() || self.in_bar || self.menu_open {
+        if self.down.is_some() || self.in_bar || self.menu_open || self.edit.is_some() {
             return;
         }
         let s = self.scale();
         let base = match (self.purpose, self.mode) {
+            _ if self.adjust => "Drag the edges or use the arrow keys (Ctrl resizes)  ·  Enter captures  ·  Esc starts again",
             (Purpose::Color, _) => "Click to copy a colour  ·  C copies  ·  arrow keys nudge  ·  Esc cancels",
             (Purpose::Scroll, _) => "Select the area to scroll  ·  Esc cancels",
             (Purpose::Text, _) => "Select the text to copy  ·  Esc cancels",
@@ -737,11 +872,71 @@ impl Handler for Overlay {
                 }
                 WM_ERASEBKGND => Some(LRESULT(1)),
                 WM_SETCURSOR => {
-                    win::set_cursor(if self.in_bar { IDC_ARROW } else { IDC_CROSS });
+                    let (x, y) = self.mouse;
+                    let on_buttons = self.adjust_buttons().map(|(a, b)| gfx::rect_contains(&a, x as f32, y as f32) || gfx::rect_contains(&b, x as f32, y as f32)).unwrap_or(false);
+                    let c = if self.in_bar || on_buttons {
+                        IDC_ARROW
+                    } else if self.adjust {
+                        self.adjust_cursor(x, y)
+                    } else {
+                        IDC_CROSS
+                    };
+                    win::set_cursor(c);
                     Some(LRESULT(1))
+                }
+                m if m == WM_APP + 21 => {
+                    self.ensure_target(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_RESET => {
+                    // A new capture: take the fresh state but keep the window's GPU resources.
+                    let mut new = *Box::from_raw(lp.0 as *mut Overlay);
+                    new.rt = self.rt.take();
+                    new.tiles = std::mem::take(&mut self.tiles);
+                    new.tiles_dirty = true;
+                    *self = new;
+                    Some(LRESULT(0))
                 }
                 WM_MOUSEMOVE => {
                     self.mouse = util::lparam_point(lp);
+                    if let Some((h, (sx, sy), r0)) = self.edit {
+                        let (dx, dy) = (self.mouse.0 - sx, self.mouse.1 - sy);
+                        let b = self.shot.bounds();
+                        let r = match h {
+                            Handle::Move => {
+                                let x = (r0.x + dx).clamp(0, b.w - r0.w);
+                                let y = (r0.y + dy).clamp(0, b.h - r0.h);
+                                Rect::new(x, y, r0.w, r0.h)
+                            }
+                            Handle::Edge(l, t, rr, bb) => {
+                                let (mut x0, mut y0, mut x1, mut y1) = (r0.x, r0.y, r0.right(), r0.bottom());
+                                if l {
+                                    x0 += dx;
+                                }
+                                if t {
+                                    y0 += dy;
+                                }
+                                if rr {
+                                    x1 += dx;
+                                }
+                                if bb {
+                                    y1 += dy;
+                                }
+                                Rect::from_points(x0, y0, x1, y1).intersect(&b)
+                            }
+                        };
+                        if r.w >= 2 && r.h >= 2 {
+                            self.sel = Some(r);
+                        }
+                        win::invalidate(hwnd);
+                        return Some(LRESULT(0));
+                    }
+                    if self.adjust {
+                        self.in_bar = self.toolbar_rect().map(|r| gfx::rect_contains(&r, self.mouse.0 as f32, self.mouse.1 as f32)).unwrap_or(false);
+                        self.hover_btn = self.button_rects().iter().position(|(_, r)| gfx::rect_contains(r, self.mouse.0 as f32, self.mouse.1 as f32));
+                        win::invalidate(hwnd);
+                        return Some(LRESULT(0));
+                    }
                     if let Some((x0, y0)) = self.down {
                         let (x, y) = self.mouse;
                         match self.mode {
@@ -790,6 +985,32 @@ impl Handler for Overlay {
                     if self.in_bar {
                         return Some(LRESULT(0)); // a click in a gap between buttons does nothing
                     }
+                    if self.adjust {
+                        let (x, y) = self.mouse;
+                        if let Some((ok, cancel)) = self.adjust_buttons() {
+                            if gfx::rect_contains(&ok, x as f32, y as f32) {
+                                if let Some(sel) = self.sel {
+                                    self.finish(hwnd, sel, None);
+                                }
+                                return Some(LRESULT(0));
+                            }
+                            if gfx::rect_contains(&cancel, x as f32, y as f32) {
+                                self.adjust = false;
+                                self.sel = None;
+                                self.update_hover();
+                                win::invalidate(hwnd);
+                                return Some(LRESULT(0));
+                            }
+                        }
+                        if let (Some(h), Some(r)) = (self.handle_at(x, y), self.sel) {
+                            self.edit = Some((h, (x, y), r));
+                            SetCapture(hwnd);
+                            return Some(LRESULT(0));
+                        }
+                        // Outside the selection: start a new one.
+                        self.adjust = false;
+                        self.sel = None;
+                    }
                     if self.purpose == Purpose::Color {
                         self.pick_color(hwnd);
                         return Some(LRESULT(0));
@@ -801,17 +1022,40 @@ impl Handler for Overlay {
                     SetCapture(hwnd);
                     Some(LRESULT(0))
                 }
+                WM_LBUTTONDBLCLK => {
+                    let (x, y) = util::lparam_point(lp);
+                    if let (true, Some(sel)) = (self.adjust, self.sel) {
+                        if sel.contains(x, y) {
+                            self.finish(hwnd, sel, None);
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
                 WM_LBUTTONUP => {
                     let _ = ReleaseCapture();
+                    if self.edit.take().is_some() {
+                        win::invalidate(hwnd);
+                        return Some(LRESULT(0));
+                    }
                     if self.down.take().is_none() {
                         return Some(LRESULT(0));
                     }
                     let (x, y) = util::lparam_point(lp);
                     match self.mode {
                         Mode::Region => {
+                            // Adjust first if the setting says so; Shift does the opposite.
+                            let adjust = crate::settings::get().adjust_selection != win::shift();
+                            if let (Some(sel), true) = (self.sel, adjust) {
+                                if sel.w >= 4 && sel.h >= 4 {
+                                    self.adjust = true;
+                                    win::invalidate(hwnd);
+                                    return Some(LRESULT(0));
+                                }
+                            }
                             if let Some(sel) = self.sel.take() {
                                 self.finish(hwnd, sel, None);
                             } else if let Some(w) = self.window_at(x, y) {
+                                self.picked = self.window_handle_at(x, y);
                                 self.finish(hwnd, w, None);
                             } else {
                                 let m = self.monitor_at_client(x, y);
@@ -819,6 +1063,7 @@ impl Handler for Overlay {
                             }
                         }
                         Mode::Window => {
+                            self.picked = self.window_handle_at(x, y);
                             let r = self.window_at(x, y).unwrap_or_else(|| self.monitor_at_client(x, y));
                             self.finish(hwnd, r, None);
                         }
@@ -847,7 +1092,12 @@ impl Handler for Overlay {
                     Some(LRESULT(0))
                 }
                 WM_RBUTTONUP => {
-                    if self.down.is_some() {
+                    if self.adjust {
+                        self.adjust = false;
+                        self.sel = None;
+                        self.update_hover();
+                        win::invalidate(hwnd);
+                    } else if self.down.is_some() {
                         self.down = None;
                         self.sel = None;
                         self.lasso.clear();
@@ -864,6 +1114,43 @@ impl Handler for Overlay {
                         let c = util::cursor_pos();
                         let _ = SetCursorPos(c.x + dx, c.y + dy);
                     };
+                    if self.adjust && !self.menu_open {
+                        let Some(r) = self.sel else { return Some(LRESULT(0)) };
+                        let step = if win::shift() { 10 } else { 1 };
+                        let b = self.shot.bounds();
+                        let resize = win::ctrl();
+                        let (dx, dy) = match vk {
+                            VK_LEFT => (-step, 0),
+                            VK_RIGHT => (step, 0),
+                            VK_UP => (0, -step),
+                            VK_DOWN => (0, step),
+                            _ => (0, 0),
+                        };
+                        if dx != 0 || dy != 0 {
+                            let n = if resize {
+                                Rect::new(r.x, r.y, (r.w + dx).max(4), (r.h + dy).max(4)).intersect(&b)
+                            } else {
+                                Rect::new((r.x + dx).clamp(0, b.w - r.w), (r.y + dy).clamp(0, b.h - r.h), r.w, r.h)
+                            };
+                            self.sel = Some(n);
+                            win::invalidate(hwnd);
+                            return Some(LRESULT(0));
+                        }
+                        match vk {
+                            VK_RETURN | VK_SPACE => {
+                                self.finish(hwnd, r, None);
+                                return Some(LRESULT(0));
+                            }
+                            VK_ESCAPE => {
+                                self.adjust = false;
+                                self.sel = None;
+                                self.update_hover();
+                                win::invalidate(hwnd);
+                                return Some(LRESULT(0));
+                            }
+                            _ => {}
+                        }
+                    }
                     match vk {
                         VK_ESCAPE => {
                             if self.menu_open {
@@ -931,6 +1218,7 @@ impl Handler for Overlay {
                 }
                 WM_DESTROY => {
                     ACTIVE.with(|a| a.set(false));
+                    WINDOW.with(|w| w.set(0));
                     None
                 }
                 _ => None,
@@ -949,9 +1237,11 @@ pub fn start_timed(purpose: Purpose, mode: Mode, delay: Option<u32>) {
     if is_active() {
         return;
     }
+    let started = std::time::Instant::now();
     // Capture first, before anything of ours is on screen.
     let vs = capture::virtual_screen();
-    let shot = capture::grab(vs);
+    let shot = crate::hdr::grab(vs);
+    let grab_ms = started.elapsed().as_secs_f64() * 1000.0;
     let wins = capture::windows();
     let mons = capture::monitors();
     let c = util::cursor_pos();
@@ -979,16 +1269,90 @@ pub fn start_timed(purpose: Purpose, mode: Mode, delay: Option<u32>) {
         delay,
         magnifier,
         done: false,
+        adjust: false,
+        edit: None,
+        tiles_dirty: true,
+        picked: None,
+        started,
+        grab_ms,
+        logged: false,
     };
     ACTIVE.with(|a| a.set(true));
+    let existing = HWND(WINDOW.with(|w| w.get()) as *mut _);
+    let hwnd = if existing.0.is_null() {
+        let hwnd = win::create("SnipOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snip", vs.x, vs.y, vs.w, vs.h, None, ov);
+        WINDOW.with(|w| w.set(hwnd.0 as isize));
+        unsafe {
+            let off: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
+        }
+        hwnd
+    } else {
+        unsafe {
+            let _ = SendMessageW(existing, WM_RESET, Some(WPARAM(0)), Some(LPARAM(Box::into_raw(Box::new(ov)) as isize)));
+            let _ = SetWindowPos(existing, Some(HWND_TOPMOST), vs.x, vs.y, vs.w, vs.h, SWP_NOACTIVATE);
+        }
+        existing
+    };
+    unsafe {
+        // Draw the new screenshot while the window is cloaked (invisible but composed), so the
+        // previous capture can never flash up, then reveal it.
+        let on: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &on as *const _ as _, 4);
+        let _ = SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(LPARAM((((c.y - vs.y) as isize & 0xFFFF) << 16) | ((c.x - vs.x) as isize & 0xFFFF))));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        let off: i32 = 0;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &off as *const _ as _, 4);
+        win::force_foreground(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// Creates the (hidden) overlay window ahead of time so the first capture is as quick as later ones.
+pub fn prewarm() {
+    if WINDOW.with(|w| w.get()) != 0 || is_active() {
+        return;
+    }
+    let vs = capture::virtual_screen();
+    let mons = capture::monitors();
+    let home = mons[0];
+    let ov = Overlay {
+        purpose: Purpose::Capture,
+        mode: Mode::Region,
+        shot: Image::new(0, 0),
+        origin: (vs.x, vs.y),
+        mons,
+        wins: vec![],
+        home,
+        rt: None,
+        tiles: vec![],
+        mouse: (0, 0),
+        down: None,
+        sel: None,
+        lasso: vec![],
+        hover_win: None,
+        hover_btn: None,
+        in_bar: false,
+        menu_open: false,
+        menu_hover: None,
+        delay: None,
+        magnifier: false,
+        done: true,
+        adjust: false,
+        edit: None,
+        tiles_dirty: false,
+        picked: None,
+        started: std::time::Instant::now(),
+        grab_ms: 0.0,
+        logged: true,
+    };
     let hwnd = win::create("SnipOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snip", vs.x, vs.y, vs.w, vs.h, None, ov);
+    WINDOW.with(|w| w.set(hwnd.0 as isize));
     unsafe {
         let off: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
-        // Compute the initial hover state before the first paint.
-        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM((((c.y - vs.y) as isize & 0xFFFF) << 16) | ((c.x - vs.x) as isize & 0xFFFF)));
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        win::force_foreground(hwnd);
-        let _ = SetFocus(Some(hwnd));
+        // Create the render target now (the window stays hidden).
+        let _ = SendMessageW(hwnd, WM_APP + 21, None, None);
     }
 }

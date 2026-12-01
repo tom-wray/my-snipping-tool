@@ -20,6 +20,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture;
+use crate::image::Image;
 use crate::audio;
 use crate::dupl;
 use crate::frame;
@@ -42,6 +43,7 @@ struct Shared {
     /// Live toggles from the control bar.
     sys_on: AtomicBool,
     mic_on: AtomicBool,
+    cam_on: AtomicBool,
     /// Whether each audio device could be opened (set by the recording thread).
     sys_ok: AtomicBool,
     mic_ok: AtomicBool,
@@ -205,6 +207,11 @@ struct Grabber {
     dupl: Option<dupl::Dupl>,
     /// The latest screen content without the pointer (Desktop Duplication only sends changes).
     clean: Vec<u8>,
+    /// Click ripples: where and when each click happened.
+    clicks: Vec<(i32, i32, Instant)>,
+    was_down: bool,
+    show_clicks: bool,
+    scale: f32,
 }
 
 impl Grabber {
@@ -235,11 +242,67 @@ impl Grabber {
                 let _ = GdiFlush();
                 clean = std::slice::from_raw_parts(bits as *const u8, (area.w * area.h * 4) as usize).to_vec();
             }
-            Some(Grabber { screen, mem, dib, old, bits: bits as *mut u8, area, dupl, clean })
+            let st = settings::get();
+            let scale = capture::monitor_at(&capture::monitors(), area.x + area.w / 2, area.y + area.h / 2).scale();
+            Some(Grabber { screen, mem, dib, old, bits: bits as *mut u8, area, dupl, clean, clicks: vec![], was_down: false, show_clicks: st.click_highlights, scale })
         }
     }
 
-    fn grab(&mut self) -> &[u8] {
+    /// Moves the captured area (when following a window). Same size; GDI capture from now on.
+    fn move_to(&mut self, x: i32, y: i32) {
+        self.area = Rect::new(x, y, self.area.w, self.area.h);
+        self.dupl = None;
+    }
+
+    /// Draws expanding rings where the mouse was clicked, and a soft dot while it's held.
+    fn draw_clicks(&mut self) {
+        let down = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) as u16 & 0x8000 != 0
+                || windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x02) as u16 & 0x8000 != 0
+        };
+        let c = util::cursor_pos();
+        if down && !self.was_down {
+            self.clicks.push((c.x, c.y, Instant::now()));
+        }
+        self.was_down = down;
+        self.clicks.retain(|(_, _, t)| t.elapsed().as_millis() < 500);
+        let a = self.area;
+        let bits = unsafe { std::slice::from_raw_parts_mut(self.bits, (a.w * a.h * 4) as usize) };
+        let s = self.scale;
+        let mut rings: Vec<(f32, f32, f32, f32, f32)> = self // (x, y, radius, thickness, strength)
+            .clicks
+            .iter()
+            .map(|(x, y, t)| {
+                let f = t.elapsed().as_secs_f32() / 0.5;
+                ((x - a.x) as f32, (y - a.y) as f32, (8.0 + 22.0 * f) * s, 3.0 * s, (1.0 - f) * 0.9)
+            })
+            .collect();
+        if down {
+            rings.push(((c.x - a.x) as f32, (c.y - a.y) as f32, 0.0, 12.0 * s, 0.35));
+        }
+        // Click colour: a warm yellow that shows up on light and dark content.
+        let (cr, cg, cb) = (255.0, 200.0, 0.0);
+        for (cx, cy, rad, th, k) in rings {
+            let reach = rad + th + 1.0;
+            let (x0, x1) = (((cx - reach) as i32).max(0), ((cx + reach) as i32 + 1).min(a.w));
+            let (y0, y1) = (((cy - reach) as i32).max(0), ((cy + reach) as i32 + 1).min(a.h));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                    let cover = (th / 2.0 + 0.5 - (d - rad).abs()).clamp(0.0, 1.0) * k;
+                    if cover <= 0.0 {
+                        continue;
+                    }
+                    let i = (((a.h - 1 - y) * a.w + x) * 4) as usize;
+                    bits[i] = (bits[i] as f32 * (1.0 - cover) + cb * cover) as u8;
+                    bits[i + 1] = (bits[i + 1] as f32 * (1.0 - cover) + cg * cover) as u8;
+                    bits[i + 2] = (bits[i + 2] as f32 * (1.0 - cover) + cr * cover) as u8;
+                }
+            }
+        }
+    }
+
+    fn grab(&mut self, cam: Option<&Image>) -> &[u8] {
         unsafe {
             let a = self.area;
             let len = (a.w * a.h * 4) as usize;
@@ -272,6 +335,13 @@ impl Grabber {
                 }
             }
             let _ = GdiFlush();
+            if self.show_clicks {
+                self.draw_clicks();
+            }
+            if let Some(cam) = cam {
+                let bits = std::slice::from_raw_parts_mut(self.bits, (a.w * a.h * 4) as usize);
+                crate::webcam::stamp(bits, a.w, a.h, cam, self.scale);
+            }
             std::slice::from_raw_parts(self.bits, (a.w * a.h * 4) as usize)
         }
     }
@@ -288,7 +358,7 @@ impl Drop for Grabber {
     }
 }
 
-fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf, String> {
+fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isize) -> std::result::Result<PathBuf, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("Media Foundation isn't available: {}", e.message()))?;
@@ -296,11 +366,20 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
     let path = video_path();
     let result = (|| {
         let enc = Encoder::new(&path, area.w as u32, area.h as u32, fps).map_err(|e| format!("Couldn't start the video encoder: {}", e.message()))?;
+        let follow = window != 0 && settings::get().follow_window;
         let mut grabber = Grabber::new(area).ok_or("Couldn't capture the screen")?;
+        if follow {
+            grabber.dupl = None; // the area may move between screens
+        }
+        let vs = capture::virtual_screen();
+        let mut cam: Option<crate::webcam::Webcam> = None;
+        let cam_size = ((area.w.min(area.h) as f32 * 0.24) as i32).clamp(96, 320);
+        info!("recording {:?} at {} fps using {}", area, fps, if grabber.dupl.is_some() { "Desktop Duplication" } else { "GDI" });
         let mut sys = audio::Source::open(true);
         let mut mic = audio::Source::open(false);
         shared.sys_ok.store(sys.is_some(), Ordering::Relaxed);
         shared.mic_ok.store(mic.is_some(), Ordering::Relaxed);
+        info!("audio: system sound {}, microphone {}", if sys.is_some() { "ok" } else { "unavailable" }, if mic.is_some() { "ok" } else { "unavailable" });
         let mut audio_written: u64 = 0; // frames
         let mut mix: Vec<f32> = Vec::new();
         // Mix audio up to `until` (recorded seconds), keeping a little behind real time so the
@@ -358,7 +437,46 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
             shared.elapsed_ms.store(recorded.as_millis() as u64, Ordering::Relaxed);
             // Timestamps follow real time, so a slow frame doesn't speed the video up.
             let t = (recorded.as_nanos() / 100) as i64;
-            enc.write(grabber.grab(), t, frame_100ns).map_err(|e| format!("Encoding failed: {}", e.message()))?;
+            if follow {
+                // Keep up with the window if it has been moved.
+                let hwnd = HWND(window as *mut _);
+                if unsafe { IsWindow(Some(hwnd)).as_bool() && !IsIconic(hwnd).as_bool() } {
+                    let mut wr = windows::Win32::Foundation::RECT::default();
+                    let ok = unsafe {
+                        windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                            hwnd,
+                            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+                            &mut wr as *mut _ as *mut _,
+                            std::mem::size_of::<windows::Win32::Foundation::RECT>() as u32,
+                        )
+                        .is_ok()
+                    };
+                    let a = grabber.area;
+                    let nx = wr.left.clamp(vs.x, vs.right() - a.w);
+                    let ny = wr.top.clamp(vs.y, vs.bottom() - a.h);
+                    if ok && (nx != a.x || ny != a.y) {
+                        grabber.move_to(nx, ny);
+                        let gap = frame::gap(a);
+                        unsafe {
+                            let _ = SetWindowPos(
+                                HWND(frame_hwnd as *mut _),
+                                None,
+                                nx - gap,
+                                ny - gap,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                            );
+                        }
+                    }
+                }
+            }
+            let cam_on = shared.cam_on.load(Ordering::Relaxed);
+            if cam_on && cam.is_none() {
+                cam = Some(crate::webcam::Webcam::start(cam_size));
+            }
+            let cam_img = if cam_on { cam.as_ref().and_then(|c| c.latest.lock().ok().and_then(|l| l.clone())) } else { None };
+            enc.write(grabber.grab(cam_img.as_ref()), t, frame_100ns).map_err(|e| format!("Encoding failed: {}", e.message()))?;
             frames += 1;
             pump_audio(recorded.as_secs_f64() - 0.15, &mut sys, &mut mic, &enc)?;
             next_due += frame_dur;
@@ -374,6 +492,7 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
         pump_audio(recorded.as_secs_f64(), &mut sys, &mut mic, &enc)?;
         drop(sys);
         drop(mic);
+        drop(cam);
         drop(grabber);
         if frames == 0 {
             return Err("Nothing was recorded".to_string());
@@ -384,8 +503,12 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
         let _ = MFShutdown();
     }
     match result {
-        Ok(()) => Ok(path),
+        Ok(()) => {
+            info!("recording saved to {}", path.display());
+            Ok(path)
+        }
         Err(e) => {
+            warn!("recording failed: {e}");
             let _ = std::fs::remove_file(&path);
             Err(e)
         }
@@ -396,6 +519,7 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>) -> std::result::Result<PathBuf
 
 #[derive(Clone, Copy, PartialEq)]
 enum Btn {
+    Cam,
     Sys,
     Mic,
     Pause,
@@ -413,17 +537,18 @@ struct Bar {
 }
 
 impl Bar {
-    fn buttons(&self, hwnd: HWND) -> [(Btn, D2D_RECT_F); 4] {
+    fn buttons(&self, hwnd: HWND) -> [(Btn, D2D_RECT_F); 5] {
         let s = self.scale;
         let (w, h) = win::client_size(hwnd);
         let b = 32.0 * s;
         let y = (h as f32 - b) / 2.0;
-        let x = |i: f32| w as f32 - 6.0 * s - (4.0 - i) * b - if i < 2.0 { 10.0 * s } else { 0.0 };
+        let x = |i: f32| w as f32 - 6.0 * s - (5.0 - i) * b - if i < 3.0 { 10.0 * s } else { 0.0 };
         [
-            (Btn::Sys, rf(x(0.0), y, b, b)),
-            (Btn::Mic, rf(x(1.0), y, b, b)),
-            (Btn::Pause, rf(x(2.0), y, b, b)),
-            (Btn::Stop, rf(x(3.0), y, b, b)),
+            (Btn::Cam, rf(x(0.0), y, b, b)),
+            (Btn::Sys, rf(x(1.0), y, b, b)),
+            (Btn::Mic, rf(x(2.0), y, b, b)),
+            (Btn::Pause, rf(x(3.0), y, b, b)),
+            (Btn::Stop, rf(x(4.0), y, b, b)),
         ]
     }
 
@@ -472,17 +597,22 @@ impl Bar {
                         p.round(rf(cx + 1.5 * s, cy - 6.0 * s, 3.5 * s, 12.0 * s), 1.0 * s, t.text);
                     }
                     Btn::Stop => p.round(rf(cx - 6.0 * s, cy - 6.0 * s, 12.0 * s, 12.0 * s), 2.0 * s, rgb(0xE81123)),
-                    Btn::Sys | Btn::Mic => {
-                        let (on, ok) = if b == Btn::Sys {
-                            (self.shared.sys_on.load(Ordering::Relaxed), self.shared.sys_ok.load(Ordering::Relaxed))
-                        } else {
-                            (self.shared.mic_on.load(Ordering::Relaxed), self.shared.mic_ok.load(Ordering::Relaxed))
+                    Btn::Sys | Btn::Mic | Btn::Cam => {
+                        let (on, ok) = match b {
+                            Btn::Sys => (self.shared.sys_on.load(Ordering::Relaxed), self.shared.sys_ok.load(Ordering::Relaxed)),
+                            Btn::Mic => (self.shared.mic_on.load(Ordering::Relaxed), self.shared.mic_ok.load(Ordering::Relaxed)),
+                            _ => (self.shared.cam_on.load(Ordering::Relaxed), true),
                         };
                         let col = if !ok { theme::with_alpha(t.text, 0.3) } else if on { t.accent } else { t.text_dim };
                         if on && ok {
                             p.round(gfx::inset(r, 2.0 * s), 4.0 * s, t.selected);
                         }
-                        icons::draw(&p, if b == Btn::Sys { Icon::Speaker } else { Icon::Mic }, cx, cy, 16.0 * s, col);
+                        let icon = match b {
+                            Btn::Sys => Icon::Speaker,
+                            Btn::Mic => Icon::Mic,
+                            _ => Icon::Webcam,
+                        };
+                        icons::draw(&p, icon, cx, cy, 16.0 * s, col);
                         if !on || !ok {
                             p.line(cx - 7.0 * s, cy + 7.0 * s, cx + 7.0 * s, cy - 7.0 * s, col, 1.5 * s);
                         }
@@ -547,6 +677,11 @@ impl Handler for Bar {
                             win::invalidate(hwnd);
                         }
                         Some(Btn::Stop) => self.stop(hwnd),
+                        Some(Btn::Cam) => {
+                            let on = !self.shared.cam_on.load(Ordering::Relaxed);
+                            self.shared.cam_on.store(on, Ordering::Relaxed);
+                            win::invalidate(hwnd);
+                        }
                         Some(b @ (Btn::Sys | Btn::Mic)) => {
                             let (flag, key) = if b == Btn::Sys { (&self.shared.sys_on, "RecordSystemAudio") } else { (&self.shared.mic_on, "RecordMicrophone") };
                             let on = !flag.load(Ordering::Relaxed);
@@ -592,7 +727,8 @@ impl Handler for Bar {
 }
 
 /// Starts recording `area` (virtual-desktop pixels).
-pub fn start(area: Rect) {
+/// Starts recording `area` (virtual-desktop pixels); `window` is the window to follow, if any.
+pub fn start(area: Rect, window: isize) {
     if is_active() {
         return;
     }
@@ -613,12 +749,13 @@ pub fn start(area: Rect) {
         paused: AtomicBool::new(false),
         sys_on: AtomicBool::new(sys_on),
         mic_on: AtomicBool::new(mic_on),
+        cam_on: AtomicBool::new(settings::get().webcam),
         sys_ok: AtomicBool::new(true),
         mic_ok: AtomicBool::new(true),
         elapsed_ms: AtomicU64::new(0),
     });
     let frame = frame::show(area);
-    let (w, h) = ((290.0 * s) as i32, (44.0 * s) as i32);
+    let (w, h) = ((322.0 * s) as i32, (44.0 * s) as i32);
     let gap = (12.0 * s) as i32;
     let x = (area.x + (area.w - w) / 2).clamp(mon.work.x + 8, mon.work.right() - w - 8);
     let y = if area.bottom() + gap + h <= mon.work.bottom() {
@@ -638,9 +775,10 @@ pub fn start(area: Rect) {
         SetTimer(Some(hwnd), TICK, 500, None);
     }
     let fps = settings::get().video_fps;
+    let frame_ptr = frame.0 as isize;
     let bar_ptr = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let r = run(area, fps, shared);
+        let r = run(area, fps, shared, window, frame_ptr);
         let ptr = Box::into_raw(Box::new(r));
         unsafe {
             let _ = PostMessageW(Some(HWND(bar_ptr as *mut _)), WM_DONE, WPARAM(0), LPARAM(ptr as isize));

@@ -74,6 +74,7 @@ struct Countdown {
     area: Rect,
     lasso: Option<Vec<(f32, f32)>>,
     flip: bool,
+    window: isize,
     frame: HWND,
     scale: f32,
     rt: Option<ID2D1HwndRenderTarget>,
@@ -149,11 +150,11 @@ impl Handler for Countdown {
                 }
                 WM_TIMER if wp.0 == SHOOT => {
                     let _ = KillTimer(Some(hwnd), SHOOT);
-                    let mut image = capture::grab(self.area);
+                    let mut image = crate::hdr::grab(self.area);
                     if let Some(poly) = &self.lasso {
                         image.mask_polygon(poly);
                     }
-                    let sel = Selection { image, rect: self.area, flip: self.flip };
+                    let sel = Selection { image, rect: self.area, flip: self.flip, window: self.window };
                     let purpose = self.purpose;
                     let _ = DestroyWindow(hwnd);
                     crate::on_selection(purpose, sel);
@@ -180,7 +181,7 @@ impl Handler for Countdown {
 
 /// Starts a countdown for `area` (virtual-desktop pixels). `lasso` is a freeform outline
 /// relative to the area.
-pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f32)>>, flip: bool) {
+pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f32)>>, flip: bool, window: isize) {
     let mons = capture::monitors();
     let mon = capture::monitor_at(&mons, area.x + area.w / 2, area.y + area.h / 2);
     let s = mon.scale();
@@ -195,6 +196,7 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
     } else {
         area.y + gap
     };
+    info!("countdown {secs}s for {:?} ({:?})", area, purpose);
     let frame = frame::show(area);
     let secs = secs.max(1);
     let shown = Rc::new(Cell::new(secs));
@@ -218,7 +220,7 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
         let _ = SetWindowDisplayAffinity(big, WDA_EXCLUDEFROMCAPTURE);
         let _ = ShowWindow(big, SW_SHOWNOACTIVATE);
     }
-    let cd = Countdown { left: secs, shown, big, purpose, area, lasso, flip, frame, scale: s, rt: None };
+    let cd = Countdown { left: secs, shown, big, purpose, area, lasso, flip, window, frame, scale: s, rt: None };
     let hwnd = win::create("SnipCountdown", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "", x, y, w, h, None, cd);
     theme::style_popup(hwnd, false);
     unsafe {

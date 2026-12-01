@@ -6,7 +6,7 @@ A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
 - **Small.** A single exe that needs no runtime and no installer, and draws with Direct2D.
 - **Offline.** It never uploads anything. The only network use is checking GitHub for updates, and that only happens when you ask or turn on the daily check.
 - **No admin rights.** It runs as your normal user.
-- **Multiple monitors.** It handles screens with different scaling, and a selection can span them.
+- **Multiple monitors.** It handles screens with different scaling, and a selection can span them. HDR screens are captured with correct brightness.
 
 ## Shortcuts
 
@@ -20,7 +20,7 @@ A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
 | `Ctrl+Alt+PrtSc` | Scrolling capture |
 | `Ctrl+Alt+R` | Record the screen to MP4 (press again to stop) |
 
-Clicking the tray icon also captures an area. Right-click it for delayed capture, recent captures, settings and more.
+Clicking the tray icon also captures an area. Right-click it for timed capture, recent captures, **Settings…**, the shortcut list and more. All shortcuts can be changed in Settings: click a shortcut and press the new keys.
 
 > Windows 11 sends `PrtSc` to its own Snipping Tool by default. On first run Snip offers to switch that off; you can change it back any time with **Print Screen opens Snip** in the tray menu. If the Snipping Tool still opens afterwards, sign out and back in once.
 
@@ -28,6 +28,7 @@ Clicking the tray icon also captures an area. Right-click it for delayed capture
 
 - `R` Rectangle, `F` Freeform, `W` Window, `S` Screen, `A` all screens.
 - The dropdown next to the mode buttons switches the capture type (screenshot, record video, copy text, pick a colour, scrolling capture) and sets a 3, 5 or 10 second timer. With a timer on, choose the area first, then get the screen ready (open a menu, hover a button); a countdown shows next to the area and it's captured live when it reaches zero. `X` (screenshot), `V` (video), `T` (text), `P` (colour) and `L` (scrolling) switch the type too.
+- **Adjusting the area.** Hold `Shift` as you let go of the mouse to adjust the area before capturing: drag its edges or middle, use the arrow keys to move it (`Shift` for 10 px, `Ctrl` to resize), then press `Enter`, double-click it or click **Capture**. `Esc` starts again. Settings → *Adjust the area before capturing* makes this the default, and `Shift` then captures straight away.
 - Hold `Ctrl` while finishing a selection (releasing the drag or clicking a window or screen) to just copy it to the clipboard without opening the editor.
 - Arrow keys move the cursor by one pixel.
 - `C` copies the colour under the cursor and `M` turns the magnifier on or off.
@@ -49,16 +50,20 @@ Clicking the tray icon also captures an area. Right-click it for delayed capture
 | `T` | Text |
 | `N` | Numbered step |
 | `B` | Blur |
+| `S` | Spotlight (darkens everything outside the area) |
+| `M` | Magnifier (a round lens showing a detail at 2×) |
 | `C` | Crop |
 
 Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
+
+The colour button also sets the size and the style of the current tool: outline, tinted or solid shapes; normal, double-headed or open arrows; solid, dashed or dotted lines; and outlined, labelled or plain text. With the select tool, changes apply to the selected annotation.
 
 **Style and editing**
 
 | Key | Action |
 |---|---|
 | `1`–`8` | Choose a colour |
-| `[` / `]` | Thinner / thicker |
+| `[` / `]` | Smaller / larger (four sizes) |
 | `Delete` | Remove the selected annotation |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 
@@ -70,7 +75,8 @@ Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
 | `Ctrl+S` | Save |
 | `Ctrl+Shift+S` | Save as |
 | `Ctrl+P` | Pin on top of other windows |
-| `Ctrl+T` | Copy text (OCR) |
+| `Ctrl+T` | Copy text from the whole image. The text button also lets you drag over just part of it |
+| `Ctrl+Shift+C` | Save and copy the file's path |
 
 **View**
 
@@ -81,11 +87,16 @@ Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
 | `Ctrl+1` | Zoom to 100% |
 | `Space`+drag or middle-drag | Pan |
 
+`Tab` and `Shift+Tab` move through the toolbar buttons; `Enter` or `Space` presses the highlighted one.
+
 ### Recording
 
 Choose **Record video** in the overlay dropdown or the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen.
 
-- **While recording.** A frame marks the area. A small bar shows the time, with buttons for system sound, microphone, pause and stop. The frame and bar aren't recorded.
+- **While recording.** A frame marks the area. A small bar shows the time, with buttons for the webcam, system sound, microphone, pause and stop. The frame and bar aren't recorded.
+- **Clicks.** Mouse clicks show as a brief yellow ripple, so viewers can see what you clicked. Turn it off in Settings.
+- **Windows that move.** When you record a window you clicked on, the recording follows it if you drag it somewhere else.
+- **Webcam.** The camera button adds your webcam as a round bubble in the bottom-right corner. It can be on by default in Settings.
 - **Audio.** The sound buttons can be switched during the recording, and Snip remembers your choice. System sound starts on and the microphone starts off.
 - **Stopping.** Use the bar, the tray menu or `Ctrl+Alt+R`.
 - **The file.** Recordings are saved as MP4 (H.264 video, AAC audio) to `Videos\Screen Recordings`. Snip uses the PC's hardware encoder when there is one, and DXGI Desktop Duplication when the area is on a single screen. You can change the folder and the frame rate in the settings.
@@ -100,12 +111,13 @@ Opens after a recording, or with **Open image or video…** in the tray menu.
   - Drag the ends of a part to trim it.
   - `S` splits at the playhead. Select a part and press `Delete` to cut it out.
   - The speed button sets each part's speed, from 0.5× to 4×.
-- **On the video.** Text, arrows, boxes, blur and zoom-ins start at the playhead and show for 3 seconds. Each one gets a bar under the timeline: drag its ends to change when it shows, or drag the middle to move it. Blur covers the whole video unless you shorten it.
+- **Zooming the timeline.** `Ctrl+scroll` over the timeline zooms in for precise cuts and scrolling moves it. `Ctrl+=` / `Ctrl+-` zoom too, and `Ctrl+0` fits the whole video again.
+- **On the video.** Text, arrows, boxes, pen, highlighter, numbered steps, spotlights, blur and zoom-ins start at the playhead and show for 3 seconds. Each one gets a bar under the timeline: drag its ends to change when it shows, or drag the middle to move it. Blur covers the whole video unless you shorten it.
 - **Crop.** Draw the area to keep. Zoom-ins ease in and out smoothly.
 - **Audio.** Mute the audio with the speaker button or `M`.
 - **Export.** Export to MP4 (`Ctrl+E`), or to an animated GIF of up to 960 px wide at 15 fps. Exports run in the background and you can cancel them.
 
-The preview plays without sound.
+The preview plays with sound, with cuts, speed changes and muting applied.
 
 ### Pinned captures
 
@@ -127,13 +139,17 @@ The update check is the only part of Snip that uses the network. It only contact
 
 ## Settings
 
-Settings are stored in `settings.ini` next to `Snip.exe`. Use **Edit settings** in the tray menu to open the file, then **Reload settings** to apply your changes. In the file you can:
+Open **Settings…** from the tray menu. Changes apply straight away. You can:
 
-- change any hotkey, or leave it empty to turn it off
-- choose whether a capture opens the editor or only copies to the clipboard
-- set the save folder and choose PNG or JPG
-- set the size of the capture history
-- choose the light, dark or system theme
+- change any shortcut by clicking it and pressing the new keys (`Backspace` turns it off)
+- choose whether a capture opens the editor or only copies, and whether to adjust the area first
+- set the screenshots and recordings folders, the image format and the frame rate
+- turn click ripples, window following and the webcam bubble on or off
+- choose the theme, start with Windows, the daily update check, and whether Print Screen opens Snip
+
+Everything is stored in `settings.ini` next to `Snip.exe`, which you can also edit by hand.
+
+**Troubleshooting.** Snip writes a small log (`snip.log`, next to the settings) that records things like startup, how quickly the overlay appeared, recordings and errors. It never grows past 512 KB: the older half is kept as `snip.old.log` and anything before that is deleted. **Open log file** is in the tray menu and in Settings.
 
 Every capture is also kept in a `history` folder; the number of captures kept is set in `settings.ini`. Open them from **Recent captures** in the tray menu.
 

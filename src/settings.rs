@@ -42,6 +42,11 @@ pub struct Settings {
     pub video_dir: PathBuf,
     pub video_fps: u32,
     pub edit_after_record: bool,
+    /// Keep the selection adjustable after letting go (Shift does the opposite).
+    pub adjust_selection: bool,
+    pub click_highlights: bool,
+    pub follow_window: bool,
+    pub webcam: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +72,10 @@ impl Default for Settings {
             video_dir: util::default_video_dir(),
             video_fps: 30,
             edit_after_record: true,
+            adjust_selection: false,
+            click_highlights: true,
+            follow_window: true,
+            webcam: false,
         }
     }
 }
@@ -161,6 +170,10 @@ pub fn load() {
                         }
                     }
                     "magnifier" => s.magnifier = parse_bool(v),
+                    "adjust_selection" => s.adjust_selection = parse_bool(v),
+                    "click_highlights" => s.click_highlights = parse_bool(v),
+                    "follow_window" => s.follow_window = parse_bool(v),
+                    "webcam" => s.webcam = parse_bool(v),
                     _ => {}
                 }
             }
@@ -172,10 +185,16 @@ pub fn load() {
     CURRENT.with(|c| *c.borrow_mut() = s);
 }
 
+/// Writes the settings file and makes `s` current.
+pub fn save(s: &Settings) {
+    let _ = std::fs::write(path(), render(s));
+    CURRENT.with(|c| *c.borrow_mut() = s.clone());
+}
+
 fn render(s: &Settings) -> String {
     let b = |v: bool| if v { "true" } else { "false" };
     format!(
-        "; Snip settings. Changes apply after \"Reload settings\" in the tray menu.\r\n\
+        "; Snip settings. Easiest to change in Settings (tray menu); edits here apply after restarting Snip.\r\n\
 ; Hotkeys: combine Ctrl, Alt, Shift, Win with a key (A-Z, 0-9, F1-F24, PrintScreen, Insert, ...).\r\n\
 ; Leave a hotkey empty to turn it off.\r\n\
 \r\n\
@@ -195,6 +214,8 @@ after_capture = {}\r\n\
 copy_on_capture = {}\r\n\
 close_editor_on_copy = {}\r\n\
 magnifier = {}\r\n\
+; true: after selecting, adjust the area and press Enter; false: capture on release (Shift does the opposite)\r\n\
+adjust_selection = {}\r\n\
 \r\n\
 [saving]\r\n\
 save_folder = {}\r\n\
@@ -208,6 +229,9 @@ video_folder = {}\r\n\
 video_fps = {}\r\n\
 ; open the video editor when a recording stops\r\n\
 edit_after_record = {}\r\n\
+click_highlights = {}\r\n\
+follow_window = {}\r\n\
+webcam = {}\r\n\
 \r\n\
 [history]\r\n\
 history = {}\r\n\
@@ -227,12 +251,16 @@ theme = {}\r\n",
         b(s.copy_on_capture),
         b(s.close_editor_on_copy),
         b(s.magnifier),
+        b(s.adjust_selection),
         s.save_dir.display(),
         s.format,
         s.jpg_quality,
         s.video_dir.display(),
         s.video_fps,
         b(s.edit_after_record),
+        b(s.click_highlights),
+        b(s.follow_window),
+        b(s.webcam),
         b(s.history),
         s.history_max,
         match s.theme {

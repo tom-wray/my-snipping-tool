@@ -5,6 +5,8 @@
 
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+mod log;
 mod annot;
 mod audio;
 mod capture;
@@ -14,6 +16,7 @@ mod dupl;
 mod editor;
 mod frame;
 mod gfx;
+mod hdr;
 mod icons;
 mod image;
 mod media;
@@ -25,11 +28,14 @@ mod record;
 mod save;
 mod scroll;
 mod settings;
+mod settingsui;
 mod theme;
 mod toast;
 mod update;
 mod util;
 mod vedit;
+mod webcam;
+mod welcome;
 mod win;
 
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -75,13 +81,15 @@ const CMD_OPEN_FOLDER: usize = 30;
 const CMD_OPEN_HISTORY: usize = 31;
 const CMD_SETTINGS: usize = 32;
 const CMD_RELOAD: usize = 33;
-const CMD_STARTUP: usize = 34;
+pub(crate) const CMD_STARTUP: usize = 34;
 const CMD_OPEN_IMAGE: usize = 35;
-const CMD_PRTSC: usize = 36;
+pub(crate) const CMD_PRTSC: usize = 36;
 const CMD_UPDATE_CHECK: usize = 37;
-const CMD_UPDATE_AUTO: usize = 38;
+pub(crate) const CMD_UPDATE_AUTO: usize = 38;
 const CMD_INSTALL: usize = 39;
 const CMD_UPDATE_INSTALL: usize = 41;
+const CMD_OPEN_LOG: usize = 42;
+const CMD_SHORTCUTS: usize = 43;
 const CMD_EXIT: usize = 40;
 const CMD_RECENT: usize = 100; // +index
 
@@ -182,6 +190,31 @@ fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
 }
 
 /// (Re)registers all hotkeys. Returns the ones that could not be registered.
+/// Lets the settings window record key combinations without Snip reacting to them.
+pub(crate) fn suspend_hotkeys() {
+    let hwnd = app_hwnd();
+    for id in [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL, CMD_RECORD] {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), id as i32);
+        }
+    }
+}
+
+/// Registers the hotkeys from the current settings; `quiet` reports clashes with a notice
+/// instead of a dialog.
+pub(crate) fn reregister_hotkeys(quiet: bool) {
+    let failed = register_hotkeys(app_hwnd());
+    if failed.is_empty() {
+        return;
+    }
+    if quiet {
+        warn!("hotkeys already in use: {}", failed.join(", "));
+        toast::show("Shortcut already in use", &format!("{} is taken by another app", failed.join(", ")), Badge::Info, None);
+    } else {
+        warn_hotkeys(&failed);
+    }
+}
+
 fn register_hotkeys(hwnd: HWND) -> Vec<String> {
     let s = settings::get();
     let mut failed = vec![];
@@ -210,6 +243,7 @@ fn warn_hotkeys(failed: &[String]) {
     if failed.is_empty() {
         return;
     }
+    warn!("hotkeys already in use: {}", failed.join(", "));
     let msg = format!(
         "These shortcuts are already used by another app, so Snip can't use them:\n\n    {}\n\n\
          You can choose different ones with Edit settings in Snip's tray menu.",
@@ -230,7 +264,7 @@ const KEYBOARD_KEY: &str = "Control Panel\\Keyboard";
 const PRTSC_VALUE: &str = "PrintScreenKeyForSnippingEnabled";
 const SNIP_KEY: &str = "Software\\Snip";
 
-fn prtsc_opens_snipping_tool() -> bool {
+pub(crate) fn prtsc_opens_snipping_tool() -> bool {
     // Missing means the Windows 11 default, which is on.
     util::reg_get_dword(KEYBOARD_KEY, PRTSC_VALUE) != Some(0)
 }
@@ -277,7 +311,7 @@ fn offer_prtsc_takeover() {
     }
 }
 
-fn startup_enabled() -> bool {
+pub(crate) fn startup_enabled() -> bool {
     util::reg_get_string(RUN_KEY, "Snip").is_some()
 }
 
@@ -298,8 +332,8 @@ pub fn start_capture() {
 fn capture_screen_now() {
     let c = util::cursor_pos();
     let m = capture::monitor_at(&capture::monitors(), c.x, c.y);
-    let image = capture::grab(m.rect);
-    on_selection(Purpose::Capture, Selection { image, flip: false, rect: m.rect });
+    let image = hdr::grab(m.rect);
+    on_selection(Purpose::Capture, Selection { image, flip: false, rect: m.rect, window: 0 });
 }
 
 /// Called by the overlay when an area has been chosen.
@@ -318,7 +352,7 @@ pub fn on_selection(purpose: Purpose, sel: Selection) {
                 }
             });
         }
-        Purpose::Record => record::start(sel.rect),
+        Purpose::Record => record::start(sel.rect, sel.window),
         Purpose::Color => {}
     }
 }
@@ -387,13 +421,7 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
             util::shell_open(&dir.to_string_lossy());
         }
         CMD_OPEN_IMAGE => open_image_dialog(hwnd),
-        CMD_SETTINGS => {
-            settings::load(); // writes the file with defaults if it is missing
-            let p = settings::path();
-            unsafe {
-                ShellExecuteNotepad(&p);
-            }
-        }
+        CMD_SETTINGS => settingsui::open(),
         CMD_RELOAD => {
             settings::load();
             theme::invalidate();
@@ -420,6 +448,8 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
             }
         }
         CMD_INSTALL => do_install(),
+        CMD_OPEN_LOG => util::shell_open(&log::path().to_string_lossy()),
+        CMD_SHORTCUTS => welcome::show(),
         CMD_PRTSC => {
             let take = prtsc_opens_snipping_tool();
             set_prtsc_for_snipping_tool(!take);
@@ -443,13 +473,6 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
     }
 }
 
-#[allow(non_snake_case)]
-unsafe fn ShellExecuteNotepad(p: &std::path::Path) {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    unsafe {
-        ShellExecuteW(None, &util::hstr("open"), &util::hstr("notepad.exe"), &util::hstr(&format!("\"{}\"", p.display())), PCWSTR::null(), SW_SHOWNORMAL);
-    }
-}
 
 fn open_image_dialog(hwnd: HWND) {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
@@ -477,7 +500,7 @@ fn open_image_dialog(hwnd: HWND) {
 
 // ---- Install and update -------------------------------------------------------------------------
 
-fn auto_update_enabled() -> bool {
+pub(crate) fn auto_update_enabled() -> bool {
     util::reg_get_dword(SNIP_KEY, "AutoUpdate") == Some(1)
 }
 
@@ -509,6 +532,7 @@ fn relaunch(exe: &std::path::Path, arg: &str) -> ! {
 }
 
 fn do_install() {
+    info!("installing to {}", install::install_dir().display());
     match install::install() {
         Ok(exe) => relaunch(&exe, "--installed"),
         Err(e) => unsafe {
@@ -581,6 +605,7 @@ fn on_update_info(r: Result<update::Release, String>, interactive: bool) {
             }
         }
         Err(e) => {
+            warn!("update check failed: {e}");
             if interactive {
                 let msg = format!("Couldn't check for updates:\n\n{e}");
                 unsafe {
@@ -667,14 +692,15 @@ fn tray_menu(hwnd: HWND, app: &mut App) {
         add(m, CMD_OPEN_IMAGE, "Open image or video…");
         add(m, CMD_OPEN_FOLDER, "Open screenshots folder");
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        add(m, CMD_SETTINGS, "Edit settings");
-        add(m, CMD_RELOAD, "Reload settings");
+        add(m, CMD_SETTINGS, "Settings…");
+        add(m, CMD_SHORTCUTS, "Keyboard shortcuts");
         let flags = if startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(m, flags, CMD_STARTUP, &util::hstr("Start with Windows"));
         let flags = if prtsc_opens_snipping_tool() { MF_STRING } else { MF_STRING | MF_CHECKED };
         let _ = AppendMenuW(m, flags, CMD_PRTSC, &util::hstr("Print Screen opens Snip"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(m, CMD_UPDATE_CHECK, "Check for updates…");
+        add(m, CMD_OPEN_LOG, "Open log file");
         let flags = if auto_update_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(m, flags, CMD_UPDATE_AUTO, &util::hstr("Check for updates daily"));
         if !install::running_installed() {
@@ -731,6 +757,7 @@ impl Handler for App {
                     match r.and_then(|p| update::swap(&p).map_err(|e| e.message().to_string())) {
                         Ok(exe) => relaunch(&exe, "--updated"),
                         Err(e) => {
+                            warn!("update install failed: {e}");
                             let msg = format!("The update couldn't be installed:\n\n{e}");
                             MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
                         }
@@ -760,6 +787,11 @@ impl Handler for App {
                 }
                 WM_SETTINGCHANGE | WM_THEMECHANGED => {
                     theme::invalidate();
+                    None
+                }
+                WM_DISPLAYCHANGE => {
+                    // Screens added, removed or switched between HDR and SDR.
+                    hdr::refresh();
                     None
                 }
                 WM_DESTROY => {
@@ -847,6 +879,17 @@ fn main() {
             return;
         }
         settings::load();
+        log::install_panic_hook();
+        info!(
+            "Snip {} starting from {} ({}), {} monitor(s)",
+            update::VERSION,
+            util::exe_path().display(),
+            if install::running_installed() { "installed" } else { "portable" },
+            capture::monitors().len()
+        );
+        for mon in capture::monitors() {
+            info!("  monitor {:?} at {} dpi{}", mon.rect, mon.dpi, if mon.primary { " (primary)" } else { "" });
+        }
         if !special {
             offer_install();
         }
@@ -856,6 +899,8 @@ fn main() {
         APP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         add_tray(hwnd);
         offer_prtsc_takeover();
+        overlay::prewarm();
+        hdr::refresh();
         let failed = register_hotkeys(hwnd);
         warn_hotkeys(&failed);
         if let Some(cmd) = arg_command() {
@@ -869,6 +914,9 @@ fn main() {
         }
         if auto_update_enabled() {
             SetTimer(Some(hwnd), TIMER_UPDATE, 20_000, None);
+        }
+        if first_arg != "--updated" {
+            welcome::show_once();
         }
 
         let mut msg = MSG::default();

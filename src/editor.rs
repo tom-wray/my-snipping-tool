@@ -46,6 +46,7 @@ enum Flyout {
 
 enum Drag {
     Create(Annot),
+    OcrRect((f32, f32), (f32, f32)),
     BlurRect((f32, f32), (f32, f32)),
     Move { idx: usize, last: (f32, f32), moved: bool },
     Crop((f32, f32), (f32, f32)),
@@ -70,6 +71,7 @@ struct Editor {
     tool: Tool,
     color: u32,
     weight: usize,
+    style: u8,
     out_scale: u32,
     zoom: f32,
     fit: bool,
@@ -88,6 +90,10 @@ struct Editor {
     src: Option<Rect>,
     /// Display scaling where the capture was taken; annotations are sized with it.
     k: f32,
+    /// Toolbar button with keyboard focus (Tab / Shift+Tab), index into items().
+    kfocus: Option<usize>,
+    /// Tool to return to after a one-off text grab.
+    prev_tool: Tool,
 }
 
 fn tool_icon(t: Tool) -> Icon {
@@ -102,7 +108,10 @@ fn tool_icon(t: Tool) -> Icon {
         Tool::Text => Icon::Text,
         Tool::Step => Icon::Step,
         Tool::Blur => Icon::Blur,
+        Tool::Spotlight => Icon::Spotlight,
+        Tool::Magnify => Icon::Zoom,
         Tool::Crop => Icon::Crop,
+        Tool::Ocr => Icon::Ocr,
     }
 }
 
@@ -118,11 +127,14 @@ fn tool_tip(t: Tool) -> &'static str {
         Tool::Text => "Text  (T)",
         Tool::Step => "Numbered step  (N)",
         Tool::Blur => "Blur / pixelate  (B)",
+        Tool::Spotlight => "Spotlight: darken everything else  (S)",
+        Tool::Magnify => "Magnifier: enlarge a detail  (M)",
         Tool::Crop => "Crop  (C)",
+        Tool::Ocr => "Drag over text to copy it",
     }
 }
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 13] = [
     Tool::Select,
     Tool::Arrow,
     Tool::Line,
@@ -133,6 +145,8 @@ const TOOLS: [Tool; 11] = [
     Tool::Text,
     Tool::Step,
     Tool::Blur,
+    Tool::Spotlight,
+    Tool::Magnify,
     Tool::Crop,
 ];
 
@@ -153,13 +167,13 @@ impl Editor {
     fn items(&self, hwnd: HWND) -> Vec<(Item, D2D_RECT_F)> {
         let s = self.s(hwnd);
         let (w, _) = win::client_size(hwnd);
-        let b = 36.0 * s;
+        let b = 34.0 * s;
         let y = (self.bar_h(hwnd) - b) / 2.0;
         let mut out = vec![];
         let mut x = 8.0 * s;
         for t in TOOLS {
             out.push((Item::Tool(t), rf(x, y, b, b)));
-            x += b + 2.0 * s;
+            x += b + 1.0 * s;
         }
         x += 10.0 * s;
         out.push((Item::Style, rf(x, y, b + 14.0 * s, b)));
@@ -318,6 +332,7 @@ impl Editor {
                 }
                 self.annots[i].color = self.color;
                 self.annots[i].weight = self.weight;
+                self.annots[i].style = self.style;
             }
         }
     }
@@ -361,9 +376,7 @@ impl Editor {
             rt.SetTransform(&gfx::translate(-self.crop.x as f32, -self.crop.y as f32));
             rt.DrawBitmap(&bmp, Some(&rf(0.0, 0.0, self.base.w as f32, self.base.h as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             let mut cache = BitmapCache::default();
-            for a in &self.annots {
-                annot::draw(&p, a, &mut cache);
-            }
+            annot::draw_all(&p, self.annots.iter(), &mut cache);
             rt.EndDraw(None, None).ok()?;
             let mut img = Image::new(w as i32, h as i32);
             wicbmp.CopyPixels(std::ptr::null(), w * 4, &mut img.px).ok()?;
@@ -404,11 +417,38 @@ impl Editor {
         let _ = hwnd;
     }
 
+    /// Copies text from the whole image.
     fn ocr(&mut self) {
         self.commit_text();
         let img = self.output();
         toast::show("Reading text…", "", Badge::Info, None);
         crate::ocr::recognize_async(img, crate::post_ocr_result);
+    }
+
+    /// Copies text from an area of the image (image coordinates).
+    fn ocr_area(&mut self, r: Rect) {
+        let full = self.render().unwrap_or_else(|| self.base.crop(self.crop));
+        let local = r.intersect(&self.crop).offset(-self.crop.x, -self.crop.y);
+        if local.w < 4 || local.h < 4 {
+            return self.ocr();
+        }
+        toast::show("Reading text…", "", Badge::Info, None);
+        crate::ocr::recognize_async(full.crop(local), crate::post_ocr_result);
+    }
+
+    /// Saves (if needed) and puts the file's path on the clipboard.
+    fn copy_path(&mut self, hwnd: HWND) {
+        self.commit_text();
+        if let Some(p) = save::quick_save(&self.output()) {
+            clipboard::set_text(hwnd, &p.display().to_string());
+            toast::show("File path copied", &p.display().to_string(), Badge::Check, Some(p));
+        }
+    }
+
+    /// The magnifier's view: the area under the lens, at half size (shown 2× enlarged).
+    fn magnify_src(&self, at: (f32, f32), r: f32) -> Rc<Image> {
+        let half = (r / 2.0).max(4.0);
+        Rc::new(self.base.crop(Rect::new((at.0 - half) as i32, (at.1 - half) as i32, (half * 2.0) as i32, (half * 2.0) as i32)))
     }
 
     fn press(&mut self, hwnd: HWND, it: Item) {
@@ -418,7 +458,15 @@ impl Editor {
             Item::Resize => self.flyout = if self.flyout == Flyout::Resize { Flyout::None } else { Flyout::Resize },
             Item::Undo => self.undo(hwnd),
             Item::Redo => self.redo(hwnd),
-            Item::Ocr => self.ocr(),
+            Item::Ocr => {
+                if self.tool == Tool::Ocr {
+                    self.tool = self.prev_tool;
+                } else {
+                    self.prev_tool = self.tool;
+                    self.tool = Tool::Ocr;
+                    toast::show("Drag over the text to copy", "or click anywhere for the whole image", Badge::Info, None);
+                }
+            }
             Item::Pin => self.pin(hwnd),
             Item::Save => self.save(hwnd, win::shift()),
             Item::Copy => self.copy(hwnd),
@@ -434,7 +482,7 @@ impl Editor {
             Flyout::None => D2D_RECT_F::default(),
             Flyout::Style => {
                 let a = self.item_rect(hwnd, Item::Style);
-                rf(a.left, a.bottom + 6.0 * s, 8.0 * s + PALETTE.len() as f32 * 32.0 * s + 8.0 * s, 104.0 * s)
+                rf(a.left, a.bottom + 6.0 * s, 8.0 * s + PALETTE.len() as f32 * 32.0 * s + 8.0 * s, if self.style_names().is_some() { 152.0 } else { 104.0 } * s)
             }
             Flyout::Resize => {
                 let a = self.item_rect(hwnd, Item::Resize);
@@ -443,7 +491,27 @@ impl Editor {
         }
     }
 
-    /// Hit targets inside the open flyout: (kind, index, rect). kind 0 = colour, 1 = weight, 2 = scale.
+    /// Style choices for the current tool (or the selected annotation), if it has any.
+    fn style_names(&self) -> Option<[&'static str; 3]> {
+        let shape_tool = self.selected.and_then(|i| self.annots.get(i)).map(|a| match a.shape {
+            Shape::Arrow(..) => Tool::Arrow,
+            Shape::Line(..) => Tool::Line,
+            Shape::Rect(..) => Tool::Rect,
+            Shape::Ellipse(..) => Tool::Ellipse,
+            Shape::Text { .. } => Tool::Text,
+            _ => Tool::Select,
+        });
+        match shape_tool.unwrap_or(self.tool) {
+            Tool::Rect | Tool::Ellipse => Some(["Outline", "Tinted", "Solid"]),
+            Tool::Arrow => Some(["Arrow", "Double", "Open"]),
+            Tool::Line => Some(["Solid", "Dashed", "Dotted"]),
+            Tool::Text => Some(["Outlined", "Label", "Plain"]),
+            _ => None,
+        }
+    }
+
+    /// Hit targets inside the open flyout: (kind, index, rect). kind 0 = colour, 1 = size,
+    /// 2 = scale, 3 = style.
     fn flyout_items(&self, hwnd: HWND) -> Vec<(u8, usize, D2D_RECT_F)> {
         let s = self.s(hwnd);
         let f = self.flyout_rect(hwnd);
@@ -453,8 +521,14 @@ impl Editor {
                 for i in 0..PALETTE.len() {
                     v.push((0, i, rf(f.left + 8.0 * s + i as f32 * 32.0 * s, f.top + 8.0 * s, 32.0 * s, 32.0 * s)));
                 }
-                for i in 0..3 {
+                for i in 0..annot::SIZES {
                     v.push((1, i, rf(f.left + 8.0 * s + i as f32 * 44.0 * s, f.top + 56.0 * s, 40.0 * s, 40.0 * s)));
+                }
+                if let Some(names) = self.style_names() {
+                    let w = (f.right - f.left - 16.0 * s) / 3.0;
+                    for i in 0..names.len() {
+                        v.push((3, i, rf(f.left + 8.0 * s + i as f32 * w, f.top + 108.0 * s, w - 4.0 * s, 36.0 * s)));
+                    }
                 }
             }
             Flyout::Resize => {
@@ -533,11 +607,16 @@ impl Editor {
                 let interp = if self.zoom >= 1.0 { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
                 rt.DrawBitmap(b, Some(&rf(0.0, 0.0, self.base.w as f32, self.base.h as f32)), 1.0, interp, None);
             }
-            for a in &self.annots {
-                annot::draw(&p, a, &mut cache);
+            match &self.drag {
+                Some(Drag::Create(a)) => annot::draw_all(&p, self.annots.iter().chain(std::iter::once(a)), &mut cache),
+                _ => annot::draw_all(&p, self.annots.iter(), &mut cache),
             }
             match &self.drag {
-                Some(Drag::Create(a)) => annot::draw(&p, a, &mut cache),
+                Some(Drag::OcrRect(a, b)) => {
+                    let r = rf(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
+                    p.fill(r, theme::with_alpha(t.accent, 0.18));
+                    p.stroke(r, t.accent, 1.5 / self.zoom);
+                }
                 Some(Drag::BlurRect(a, b)) => {
                     let r = rf(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
                     p.fill(r, rgba(0x808080, 0.35));
@@ -636,7 +715,7 @@ impl Editor {
                     let dx = r.left + 16.0 * s;
                     p.ellipse(dx, cy, 8.0 * s, 8.0 * s, theme::rgb(self.color));
                     p.ellipse_stroke(dx, cy, 8.0 * s, 8.0 * s, t.surface_border, 1.0);
-                    let bw = [2.0, 3.5, 6.0][self.weight] * s;
+                    let bw = [2.0, 3.0, 4.5, 6.5][self.weight.min(3)] * s;
                     p.round(rf(r.left + 30.0 * s, cy - bw / 2.0, 14.0 * s, bw), bw / 2.0, t.text);
                 }
                 Item::Resize => icons::draw(p, Icon::Resize, cx, cy, 16.0 * s, col),
@@ -651,6 +730,9 @@ impl Editor {
                 let w = 14.0 * s;
                 p.round(rf(cx - w / 2.0, r.bottom - 3.0 * s, w, 3.0 * s), 1.5 * s, t.accent);
             }
+        }
+        if let Some((_, r)) = self.kfocus.and_then(|i| items.get(i)) {
+            p.round_stroke(gfx::inset(*r, -2.0 * s), 6.0 * s, t.text, 2.0 * s);
         }
         // Dividers between groups.
         let div = |x: f32| p.line(x, 14.0 * s, x, self.bar_h(hwnd) - 14.0 * s, t.divider, 1.0);
@@ -690,8 +772,18 @@ impl Editor {
                     } else if hover {
                         p.round(r, 4.0 * s, t.hover);
                     }
-                    let d = [3.0, 6.0, 11.0][i] * s;
+                    let d = [3.0, 5.5, 9.0, 14.0][i.min(3)] * s;
                     p.ellipse(cx, cy, d / 2.0, d / 2.0, t.text);
+                }
+                3 => {
+                    if i == self.style as usize {
+                        p.round(r, 4.0 * s, t.selected);
+                    } else if hover {
+                        p.round(r, 4.0 * s, t.hover);
+                    }
+                    if let Some(names) = self.style_names() {
+                        p.text(names[i], r, 12.5 * s, if i == self.style as usize { 600 } else { 400 }, t.text, Align::Center);
+                    }
                 }
                 _ => {
                     let pct = RESIZE_STEPS[i];
@@ -711,7 +803,11 @@ impl Editor {
         if self.flyout == Flyout::Style {
             let y = f.top + 50.0 * s;
             p.line(f.left + 8.0 * s, y, f.right - 8.0 * s, y, t.divider, 1.0);
-            p.text("Thickness", rf(f.left + 150.0 * s, f.top + 56.0 * s, 120.0 * s, 40.0 * s), 12.0 * s, 400, t.text_dim, Align::Left);
+            p.text("Size", rf(f.left + 190.0 * s, f.top + 56.0 * s, 80.0 * s, 40.0 * s), 12.0 * s, 400, t.text_dim, Align::Left);
+            if self.style_names().is_some() {
+                let y = f.top + 102.0 * s;
+                p.line(f.left + 8.0 * s, y, f.right - 8.0 * s, y, t.divider, 1.0);
+            }
         }
     }
 
@@ -722,13 +818,13 @@ impl Editor {
         }
         let tip = match it {
             Item::Tool(tt) => tool_tip(tt),
-            Item::Style => "Colour and thickness",
+            Item::Style => "Colour, size and style",
             Item::Resize => "Resize output",
             Item::Undo => "Undo  (Ctrl+Z)",
             Item::Redo => "Redo  (Ctrl+Y)",
-            Item::Ocr => "Copy text from image  (Ctrl+T)",
+            Item::Ocr => "Copy text: drag over it, or click for everything  (Ctrl+T)",
             Item::Pin => "Pin on top of other windows  (Ctrl+P)",
-            Item::Save => "Save  (Ctrl+S)  ·  Shift-click: Save as",
+            Item::Save => "Save  (Ctrl+S)  ·  Shift-click: Save as  ·  Ctrl+Shift+C: copy file path",
             Item::Copy => "Copy  (Ctrl+C or Enter)",
         };
         let s = self.s(hwnd);
@@ -777,6 +873,10 @@ impl Editor {
                             }
                             1 => {
                                 self.weight = i;
+                                self.apply_style();
+                            }
+                            3 => {
+                                self.style = i as u8;
                                 self.apply_style();
                             }
                             _ => {
@@ -842,17 +942,18 @@ impl Editor {
                     self.commit_text();
                     self.push_undo();
                     let size = annot::text_size(self.weight) * self.k;
-                    self.annots.push(Annot { shape: Shape::Text { at: (p.0, p.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight, k: self.k });
+                    self.annots.push(Annot { shape: Shape::Text { at: (p.0, p.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight, k: self.k, style: self.style });
                     self.editing = Some(self.annots.len() - 1);
                 }
             }
             Tool::Step => {
                 self.push_undo();
                 let n = self.next_step();
-                self.annots.push(Annot { shape: Shape::Step { at: p, n }, color: self.color, weight: self.weight, k: self.k });
+                self.annots.push(Annot { shape: Shape::Step { at: p, n }, color: self.color, weight: self.weight, k: self.k, style: self.style });
             }
             Tool::Crop => self.drag = Some(Drag::Crop(p, p)),
             Tool::Blur => self.drag = Some(Drag::BlurRect(p, p)),
+            Tool::Ocr => self.drag = Some(Drag::OcrRect(p, p)),
             t => {
                 let shape = match t {
                     Tool::Arrow => Shape::Arrow(p, p),
@@ -860,9 +961,11 @@ impl Editor {
                     Tool::Rect => Shape::Rect(p, p),
                     Tool::Ellipse => Shape::Ellipse(p, p),
                     Tool::Pen => Shape::Pen(vec![p]),
+                    Tool::Spotlight => Shape::Spotlight(p, p),
+                    Tool::Magnify => Shape::Magnify { at: p, r: 0.0, src: Rc::new(Image::new(0, 0)) },
                     _ => Shape::Highlighter(vec![p]),
                 };
-                self.drag = Some(Drag::Create(Annot { shape, color: self.color, weight: self.weight, k: self.k }));
+                self.drag = Some(Drag::Create(Annot { shape, color: self.color, weight: self.weight, k: self.k, style: self.style }));
             }
         }
         win::invalidate(hwnd);
@@ -890,7 +993,11 @@ impl Editor {
             }
             Some(Drag::Create(a)) => match &mut a.shape {
                 Shape::Arrow(s, e) | Shape::Line(s, e) => *e = self.constrain(*s, p, false),
-                Shape::Rect(s, e) | Shape::Ellipse(s, e) => *e = self.constrain(*s, p, true),
+                Shape::Rect(s, e) | Shape::Ellipse(s, e) | Shape::Spotlight(s, e) => *e = self.constrain(*s, p, true),
+                Shape::Magnify { at, r, src } => {
+                    *r = ((p.0 - at.0).powi(2) + (p.1 - at.1).powi(2)).sqrt();
+                    *src = self.magnify_src(*at, *r);
+                }
                 Shape::Pen(pts) | Shape::Highlighter(pts) => {
                     let last = *pts.last().unwrap();
                     if (last.0 - p.0).abs() + (last.1 - p.1).abs() >= 1.5 / self.zoom.max(0.25) {
@@ -907,7 +1014,7 @@ impl Editor {
                 }
                 _ => {}
             },
-            Some(Drag::BlurRect(_, e)) | Some(Drag::Crop(_, e)) => {
+            Some(Drag::BlurRect(_, e)) | Some(Drag::Crop(_, e)) | Some(Drag::OcrRect(_, e)) => {
                 let b = self.base.bounds();
                 *e = (p.0.clamp(b.x as f32, b.right() as f32), p.1.clamp(b.y as f32, b.bottom() as f32));
             }
@@ -941,8 +1048,17 @@ impl Editor {
                 let r = Rect::from_points(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32);
                 if let Some((r, patch)) = self.blur_patch(r) {
                     self.push_undo();
-                    self.annots.push(Annot { shape: Shape::Blur { r, patch }, color: 0, weight: 0, k: self.k });
+                    self.annots.push(Annot { shape: Shape::Blur { r, patch }, color: 0, weight: 0, k: self.k, style: self.style });
                 }
+            }
+            Some(Drag::OcrRect(a, b)) => {
+                let r = Rect::from_points(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32);
+                if r.w < 4 || r.h < 4 {
+                    self.ocr();
+                } else {
+                    self.ocr_area(r);
+                }
+                self.tool = self.prev_tool;
             }
             Some(Drag::Crop(a, b)) => {
                 let r = Rect::from_points(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32)
@@ -964,6 +1080,11 @@ impl Editor {
                     if let Some((r, patch)) = self.blur_patch(r) {
                         self.annots[idx].shape = Shape::Blur { r, patch };
                     }
+                }
+                // A moved magnifier shows what is under its new position.
+                if let Some(Shape::Magnify { at, r, .. }) = self.annots.get(idx).map(|a| a.shape.clone()) {
+                    let src = self.magnify_src(at, r);
+                    self.annots[idx].shape = Shape::Magnify { at, r, src };
                 }
             }
             _ => {}
@@ -991,7 +1112,7 @@ impl Editor {
                     IDC_ARROW
                 }
             }
-            Tool::Text => IDC_IBEAM,
+            Tool::Text | Tool::Ocr => IDC_IBEAM,
             _ => IDC_CROSS,
         }
     }
@@ -1013,6 +1134,7 @@ impl Editor {
         }
         if ctrl {
             match vk.0 as u8 {
+                b'C' if shift => self.copy_path(hwnd),
                 b'C' => self.copy(hwnd),
                 b'S' => self.save(hwnd, shift),
                 b'Z' if shift => self.redo(hwnd),
@@ -1043,7 +1165,23 @@ impl Editor {
             return true;
         }
         match vk {
+            VK_TAB => {
+                // Keyboard access to the toolbar.
+                let n = self.items(hwnd).len();
+                self.kfocus = Some(match (self.kfocus, shift) {
+                    (None, false) => 0,
+                    (None, true) => n - 1,
+                    (Some(i), false) => (i + 1) % n,
+                    (Some(i), true) => (i + n - 1) % n,
+                });
+            }
+            VK_RETURN | VK_SPACE if self.kfocus.is_some() => {
+                if let Some((it, _)) = self.items(hwnd).get(self.kfocus.unwrap()).copied() {
+                    self.press(hwnd, it);
+                }
+            }
             VK_RETURN => self.copy(hwnd),
+            VK_ESCAPE if self.kfocus.is_some() => self.kfocus = None,
             VK_ESCAPE => {
                 if self.flyout != Flyout::None {
                     self.flyout = Flyout::None;
@@ -1075,7 +1213,7 @@ impl Editor {
                 self.apply_style();
             }
             VK_OEM_6 => {
-                self.weight = (self.weight + 1).min(2);
+                self.weight = (self.weight + 1).min(annot::SIZES - 1);
                 self.apply_style();
             }
             _ => {
@@ -1092,6 +1230,8 @@ impl Editor {
                     b'N' => Some(Tool::Step),
                     b'B' => Some(Tool::Blur),
                     b'C' => Some(Tool::Crop),
+                    b'S' => Some(Tool::Spotlight),
+                    b'M' => Some(Tool::Magnify),
                     _ => None,
                 };
                 if let Some(t) = tool {
@@ -1163,7 +1303,7 @@ impl Handler for Editor {
                 WM_GETMINMAXINFO => {
                     let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                     let s = self.s(hwnd);
-                    mmi.ptMinTrackSize.x = (850.0 * s) as i32;
+                    mmi.ptMinTrackSize.x = (900.0 * s) as i32;
                     mmi.ptMinTrackSize.y = (300.0 * s) as i32;
                     Some(LRESULT(0))
                 }
@@ -1259,7 +1399,7 @@ pub fn open(img: Image, src: Option<Rect>) {
     let s = mon.scale();
     let work = mon.work;
     let margin = 28.0 * s;
-    let cw = ((img.w as f32 + 2.0 * margin) as i32).max((880.0 * s) as i32).min((work.w as f32 * 0.9) as i32);
+    let cw = ((img.w as f32 + 2.0 * margin) as i32).max((940.0 * s) as i32).min((work.w as f32 * 0.9) as i32);
     let ch = ((img.h as f32 + 2.0 * margin + 48.0 * s) as i32).max((420.0 * s) as i32).min((work.h as f32 * 0.9) as i32);
     let style = WS_OVERLAPPEDWINDOW;
     let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
@@ -1279,6 +1419,7 @@ pub fn open(img: Image, src: Option<Rect>) {
         tool: Tool::Arrow,
         color: PALETTE[0],
         weight: 1,
+        style: 0,
         out_scale: 100,
         zoom: 1.0,
         fit: true,
@@ -1296,6 +1437,8 @@ pub fn open(img: Image, src: Option<Rect>) {
         space: false,
         src,
         k: mon.scale(),
+        kfocus: None,
+        prev_tool: Tool::Arrow,
     };
     let hwnd = win::create("SnipEditor", WINDOW_EX_STYLE(0), style, "Snip", x, y, w, h, None, ed);
     theme::style_window(hwnd, &theme::current());

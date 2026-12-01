@@ -129,7 +129,6 @@ pub fn grab(r: Rect) -> Image {
 
 #[derive(Clone, Debug)]
 pub struct WinInfo {
-    #[allow(dead_code)]
     pub hwnd: HWND,
     pub rect: Rect,
 }

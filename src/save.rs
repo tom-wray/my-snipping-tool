@@ -176,6 +176,27 @@ pub fn save_dialog(owner: HWND, dir: &Path, name: &str, filters: &[(&str, &str)]
     }
 }
 
+/// The Windows folder picker.
+pub fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS};
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(opts) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS);
+        }
+        let _ = std::fs::create_dir_all(start);
+        if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&util::hstr(&start.to_string_lossy()), None) {
+            let _ = dlg.SetFolder(&folder);
+        }
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(p.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(p.0 as *const _));
+        Some(path)
+    }
+}
+
 /// Loads any image Windows can decode, as premultiplied BGRA.
 pub fn load(path: &Path) -> Option<Image> {
     unsafe {

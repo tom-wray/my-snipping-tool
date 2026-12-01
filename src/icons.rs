@@ -46,6 +46,8 @@ pub enum Icon {
     Trash,
     Zoom,
     Film,
+    Spotlight,
+    Webcam,
 }
 
 /// Draws `icon` centred on (cx, cy) in a `size`-pixel box.
@@ -259,6 +261,20 @@ pub fn draw(p: &Painter, icon: Icon, cx: f32, cy: f32, size: f32, c: D2D1_COLOR_
             line(10.5, 10.5, 14.0, 14.0);
             line(5.0, 7.0, 9.0, 7.0);
             line(7.0, 5.0, 7.0, 9.0);
+        }
+        Icon::Webcam => {
+            let (x, y) = m(8.0, 7.0);
+            p.ellipse_stroke(x, y, 5.5 * s, 5.5 * s, c, w);
+            p.ellipse(x, y, 1.8 * s, 1.8 * s, c);
+            line(5.0, 14.0, 11.0, 14.0);
+            line(8.0, 12.5, 8.0, 14.0);
+        }
+        Icon::Spotlight => {
+            for (x, y, ww, hh) in [(1.5, 1.5, 13.0, 3.0), (1.5, 11.5, 13.0, 3.0), (1.5, 4.5, 3.0, 7.0), (11.5, 4.5, 3.0, 7.0)] {
+                let (a, b) = m(x, y);
+                p.fill(gfx::rf(a, b, ww * s, hh * s), crate::theme::with_alpha(c, c.a * 0.45));
+            }
+            rrect(4.5, 4.5, 11.5, 11.5, 1.0);
         }
         Icon::Film => {
             rrect(1.5, 2.5, 14.5, 13.5, 1.5);

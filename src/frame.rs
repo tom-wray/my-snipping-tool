@@ -60,6 +60,13 @@ impl Handler for Frame {
     }
 }
 
+/// How far outside the area the frame window starts.
+pub fn gap(area: Rect) -> i32 {
+    let mons = capture::monitors();
+    let s = capture::monitor_at(&mons, area.x + area.w / 2, area.y + area.h / 2).scale();
+    (2.0 * s).round().max(2.0) as i32 + 1
+}
+
 /// Shows a frame just outside `area` (virtual-desktop pixels). Destroy it with DestroyWindow.
 pub fn show(area: Rect) -> HWND {
     let mons = capture::monitors();

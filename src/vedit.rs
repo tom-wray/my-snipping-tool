@@ -73,12 +73,28 @@ enum Tool {
     Text,
     Arrow,
     Rect,
+    Pen,
+    Highlighter,
+    Step,
+    Spotlight,
     Blur,
     Zoom,
     Crop,
 }
 
-const TOOLS: [Tool; 7] = [Tool::Select, Tool::Text, Tool::Arrow, Tool::Rect, Tool::Blur, Tool::Zoom, Tool::Crop];
+const TOOLS: [Tool; 11] = [
+    Tool::Select,
+    Tool::Text,
+    Tool::Arrow,
+    Tool::Rect,
+    Tool::Pen,
+    Tool::Highlighter,
+    Tool::Step,
+    Tool::Spotlight,
+    Tool::Blur,
+    Tool::Zoom,
+    Tool::Crop,
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
@@ -108,6 +124,8 @@ enum Edge {
 
 enum Drag {
     Scrub,
+    /// Freehand pen or highlighter stroke, in source pixels.
+    Stroke(Vec<(f32, f32)>),
     /// Creating something on the canvas: start and current point in source pixels.
     Draw((f32, f32), (f32, f32)),
     MoveOver { idx: Sel, last: (f32, f32) },
@@ -154,6 +172,7 @@ struct VEditor {
     tool: Tool,
     color: u32,
     weight: usize,
+    style: u8,
     k: f32,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
@@ -164,6 +183,13 @@ struct VEditor {
     export: Option<Export>,
     rt: Option<ID2D1HwndRenderTarget>,
     cache: BitmapCache,
+    /// Visible part of the timeline (output seconds); view_len 0 means "fit everything".
+    view_start: f64,
+    view_len: f64,
+    /// Sound during playback.
+    player: Option<AudioPreview>,
+    /// Toolbar button with keyboard focus.
+    kfocus: Option<usize>,
 }
 
 // ---- Pure timeline maths (shared with the exporter) ------------------------------------------
@@ -225,7 +251,8 @@ fn composite(p: &Painter, bmp: &ID2D1Bitmap, frame: &Image, t: f64, crop: Rect, 
         p.rt.SetTransform(&m);
         let interp = if scale >= 1.0 { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
         p.rt.DrawBitmap(bmp, Some(&rf(0.0, 0.0, frame.w as f32, frame.h as f32)), 1.0, interp, None);
-        for o in overs.iter().filter(|o| t >= o.start && t <= o.end) {
+        let visible: Vec<&Over> = overs.iter().filter(|o| t >= o.start && t <= o.end).collect();
+        for o in &visible {
             if let Shape::Blur { r, .. } = &o.a.shape {
                 let r = r.intersect(&frame.bounds());
                 if r.w > 2 && r.h > 2 {
@@ -235,10 +262,9 @@ fn composite(p: &Painter, bmp: &ID2D1Bitmap, frame: &Image, t: f64, crop: Rect, 
                         p.rt.DrawBitmap(&b, Some(&rf(r.x as f32, r.y as f32, r.w as f32, r.h as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
                     }
                 }
-            } else {
-                annot::draw(p, &o.a, cache);
             }
         }
+        annot::draw_all(p, visible.iter().filter(|o| !matches!(o.a.shape, Shape::Blur { .. })).map(|o| &o.a), cache);
         p.rt.SetTransform(&old);
         p.rt.PopAxisAlignedClip();
     }
@@ -469,13 +495,13 @@ impl VEditor {
     fn items(&self, hwnd: HWND) -> Vec<(Item, D2D_RECT_F)> {
         let s = self.s(hwnd);
         let (w, _) = win::client_size(hwnd);
-        let b = 36.0 * s;
+        let b = 34.0 * s;
         let y = (self.bar_h(hwnd) - b) / 2.0;
         let mut v = vec![];
         let mut x = 8.0 * s;
         for t in TOOLS {
             v.push((Item::Tool(t), rf(x, y, b, b)));
-            x += b + 2.0 * s;
+            x += b + 1.0 * s;
         }
         x += 10.0 * s;
         v.push((Item::Color, rf(x, y, b, b)));
@@ -505,19 +531,44 @@ impl VEditor {
         self.items(hwnd).into_iter().find(|(i, _)| *i == it).map(|(_, r)| r).unwrap_or_default()
     }
 
+    /// The visible timeline window: (start, length) in output seconds.
+    fn view(&self) -> (f64, f64) {
+        let total = self.total().max(0.001);
+        let len = if self.view_len <= 0.0 { total } else { self.view_len.clamp(total.min(1.0), total) };
+        (self.view_start.clamp(0.0, (total - len).max(0.0)), len)
+    }
+
     fn pps(&self, hwnd: HWND) -> f32 {
         let (_, _, segs, _) = self.timeline(hwnd);
-        (segs.right - segs.left) / self.total().max(0.001) as f32
+        (segs.right - segs.left) / self.view().1 as f32
     }
 
     fn t_to_x(&self, hwnd: HWND, t: f64) -> f32 {
         let (_, _, segs, _) = self.timeline(hwnd);
-        segs.left + t as f32 * self.pps(hwnd)
+        segs.left + ((t - self.view().0) as f32) * self.pps(hwnd)
     }
 
     fn x_to_t(&self, hwnd: HWND, x: f32) -> f64 {
         let (_, _, segs, _) = self.timeline(hwnd);
-        (((x - segs.left) / self.pps(hwnd)) as f64).clamp(0.0, self.total())
+        (self.view().0 + ((x - segs.left) / self.pps(hwnd)) as f64).clamp(0.0, self.total())
+    }
+
+    /// Zooms the timeline by `factor` keeping output time `anchor` under the same spot.
+    fn zoom_timeline(&mut self, factor: f64, anchor: f64) {
+        let (start, len) = self.view();
+        let total = self.total().max(0.001);
+        let new_len = (len / factor).clamp(total.min(1.0), total);
+        let frac = ((anchor - start) / len).clamp(0.0, 1.0);
+        self.view_start = (anchor - frac * new_len).clamp(0.0, (total - new_len).max(0.0));
+        self.view_len = if (new_len - total).abs() < 1e-6 { 0.0 } else { new_len };
+    }
+
+    /// Scrolls the timeline so the playhead stays visible.
+    fn follow_playhead(&mut self) {
+        let (start, len) = self.view();
+        if self.view_len > 0.0 && (self.t < start || self.t > start + len) {
+            self.view_start = (self.t - len * 0.1).max(0.0);
+        }
     }
 
     fn seg_rect(&self, hwnd: HWND, i: usize) -> D2D_RECT_F {
@@ -599,6 +650,9 @@ impl VEditor {
     fn set_t(&mut self, t: f64) {
         self.t = t.clamp(0.0, self.total());
         self.show_frame();
+        if self.playing {
+            self.follow_playhead();
+        }
     }
 
     fn play(&mut self, hwnd: HWND, on: bool) {
@@ -610,8 +664,14 @@ impl VEditor {
                 }
                 self.play_from = (Instant::now(), self.t);
                 SetTimer(Some(hwnd), TIMER_PLAY, 12, None);
+                self.player = if self.info.has_audio && self.volume > 0.0 {
+                    Some(AudioPreview::start(self.path.clone(), self.segs.clone(), self.volume, self.t))
+                } else {
+                    None
+                };
             } else {
                 let _ = KillTimer(Some(hwnd), TIMER_PLAY);
+                self.player = None;
             }
         }
         win::invalidate(hwnd);
@@ -849,8 +909,12 @@ impl VEditor {
                 Some(Drag::Draw(a, b)) => {
                     let r = D2D_RECT_F { left: a.0.min(b.0), top: a.1.min(b.1), right: a.0.max(b.0), bottom: a.1.max(b.1) };
                     match self.tool {
-                        Tool::Arrow => annot::draw(&p, &Annot { shape: Shape::Arrow(*a, *b), color: self.color, weight: self.weight, k: self.k }, &mut cache),
-                        Tool::Rect => annot::draw(&p, &Annot { shape: Shape::Rect(*a, *b), color: self.color, weight: self.weight, k: self.k }, &mut cache),
+                        Tool::Arrow => annot::draw(&p, &Annot { shape: Shape::Arrow(*a, *b), color: self.color, weight: self.weight, k: self.k, style: self.style }, &mut cache),
+                        Tool::Rect => annot::draw(&p, &Annot { shape: Shape::Rect(*a, *b), color: self.color, weight: self.weight, k: self.k, style: self.style }, &mut cache),
+                        Tool::Spotlight => {
+                            let sp = Annot { shape: Shape::Spotlight(*a, *b), color: self.color, weight: self.weight, k: self.k, style: 0 };
+                            annot::draw_all(&p, std::iter::once(&sp), &mut cache);
+                        }
                         Tool::Zoom => {
                             let z = self.zoom_rect(*a, *b);
                             p.fill(rf(z.x as f32, z.y as f32, z.w as f32, z.h as f32), rgba(0xFFFFFF, 0.12));
@@ -863,6 +927,10 @@ impl VEditor {
                     }
                 }
                 _ => {}
+            }
+            if let Some(Drag::Stroke(pts)) = &self.drag {
+                let shape = if self.tool == Tool::Highlighter { Shape::Highlighter(pts.clone()) } else { Shape::Pen(pts.clone()) };
+                annot::draw(&p, &Annot { shape, color: self.color, weight: self.weight, k: self.k, style: self.style }, &mut cache);
             }
             if let Some(r) = self.sel_rect_src() {
                 let dash = gfx::stroke_style(D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, D2D1_DASH_STYLE_DASH);
@@ -923,6 +991,10 @@ impl VEditor {
                         Tool::Text => Icon::Text,
                         Tool::Arrow => Icon::Arrow,
                         Tool::Rect => Icon::Rect,
+                        Tool::Pen => Icon::Pen,
+                        Tool::Highlighter => Icon::Highlighter,
+                        Tool::Step => Icon::Step,
+                        Tool::Spotlight => Icon::Spotlight,
                         Tool::Blur => Icon::Blur,
                         Tool::Zoom => Icon::Zoom,
                         Tool::Crop => Icon::Crop,
@@ -958,6 +1030,9 @@ impl VEditor {
                 Item::Export => {}
             }
         }
+        if let Some((_, r)) = self.kfocus.and_then(|i| self.items(hwnd).get(i).copied()) {
+            p.round_stroke(gfx::inset(r, -2.0 * s), 6.0 * s, t.text, 2.0 * s);
+        }
         let div = |x: f32| p.line(x, 14.0 * s, x, self.bar_h(hwnd) - 14.0 * s, t.divider, 1.0);
         div(self.item_rect(hwnd, Item::Color).left - 6.0 * s);
         div(self.item_rect(hwnd, Item::Split).left - 6.0 * s);
@@ -968,6 +1043,10 @@ impl VEditor {
                 Item::Tool(Tool::Text) => "Text  (T)",
                 Item::Tool(Tool::Arrow) => "Arrow  (A)",
                 Item::Tool(Tool::Rect) => "Box  (R)",
+                Item::Tool(Tool::Pen) => "Pen  (P)",
+                Item::Tool(Tool::Highlighter) => "Highlighter  (H)",
+                Item::Tool(Tool::Step) => "Numbered step  (N)",
+                Item::Tool(Tool::Spotlight) => "Spotlight: darken everything else  (L)",
                 Item::Tool(Tool::Blur) => "Blur an area  (B)",
                 Item::Tool(Tool::Zoom) => "Zoom in on an area  (Z)",
                 Item::Tool(Tool::Crop) => "Crop the whole video  (C)",
@@ -1038,12 +1117,22 @@ impl VEditor {
         );
         p.text(&info, rf(w as f32 - 320.0 * s, transport.top, 304.0 * s, transport.bottom - transport.top), 12.0 * s, 400, t.text_dim, Align::Right);
 
+        // Everything on the timeline is clipped to the track area (it can be zoomed and scrolled).
+        let (_, _, segs_area, _) = self.timeline(hwnd);
+        let track = D2D_RECT_F { left: segs_area.left - 2.0, top: ruler.top, right: segs_area.right + 2.0, bottom: lane.bottom + 2.0 };
+        unsafe {
+            p.rt.PushAxisAlignedClip(&track, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        let (vstart, vlen) = self.view();
+        if self.view_len > 0.0 {
+            let z = format!("Timeline {:.0}×  ·  Ctrl+scroll to zoom, scroll to move", self.total() / vlen);
+            p.text(&z, rf(w as f32 - 640.0 * s, transport.top, 300.0 * s, transport.bottom - transport.top), 11.5 * s, 400, t.text_dim, Align::Right);
+        }
         // Ruler ticks.
-        let total = self.total().max(0.001);
         let pps = self.pps(hwnd);
-        let step = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0].into_iter().find(|st| *st as f32 * pps >= 70.0 * s).unwrap_or(600.0);
-        let mut k = 0.0;
-        while k <= total + 1e-6 {
+        let step = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0].into_iter().find(|st| *st as f32 * pps >= 70.0 * s).unwrap_or(600.0);
+        let mut k = (vstart / step).floor() * step;
+        while k <= vstart + vlen + 1e-6 {
             let x = self.t_to_x(hwnd, k);
             p.line(x, ruler.bottom - 6.0 * s, x, ruler.bottom, t.text_dim, 1.0);
             p.text(&fmt_time(k), rf(x + 3.0 * s, ruler.top, 60.0 * s, ruler.bottom - ruler.top - 4.0 * s), 10.5 * s, 400, t.text_dim, Align::Left);
@@ -1060,8 +1149,12 @@ impl VEditor {
             }
             let th = (inner.bottom - inner.top).max(1.0);
             let tw = th * self.info.w as f32 / self.info.h.max(1) as f32;
+            // Only draw the thumbnails that are on screen.
             let mut x = inner.left;
-            while x < inner.right {
+            if x < track.left - tw {
+                x += ((track.left - x) / tw).floor() * tw;
+            }
+            while x < inner.right.min(track.right) {
                 let out_t = seg_out_start(&self.segs, i) + ((x + tw / 2.0 - r.left) / pps) as f64;
                 let src = seg.start + (out_t - seg_out_start(&self.segs, i)) * seg.speed;
                 let idx = (src / self.thumb_step).round() as usize;
@@ -1115,8 +1208,14 @@ impl VEditor {
             p.text(&label, rf(r.left + 5.0 * s, r.top, (r.right - r.left - 8.0 * s).max(0.0), r.bottom - r.top), 10.0 * s, 600, theme::rgb(0xFFFFFF), Align::Left);
         }
 
+        unsafe {
+            p.rt.PopAxisAlignedClip();
+        }
         // Playhead.
         let x = self.t_to_x(hwnd, self.t);
+        if x < track.left || x > track.right {
+            return;
+        }
         p.line(x, ruler.top, x, lane.bottom, t.accent, 2.0 * s);
         if let Some(g) = gfx::path(&[(x - 6.0 * s, ruler.top), (x + 6.0 * s, ruler.top), (x, ruler.top + 8.0 * s)], true, true) {
             p.geom_fill(&g, t.accent);
@@ -1293,13 +1392,21 @@ impl VEditor {
                     let (start, end) = self.default_span();
                     let size = annot::text_size(self.weight) * self.k;
                     self.overs.push(Over {
-                        a: Annot { shape: Shape::Text { at: (pnt.0, pnt.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight, k: self.k },
+                        a: Annot { shape: Shape::Text { at: (pnt.0, pnt.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight, k: self.k, style: self.style },
                         start,
                         end,
                     });
                     self.editing = Some(self.overs.len() - 1);
                     self.sel = Some(Sel::Over(self.overs.len() - 1));
                 }
+            }
+            Tool::Pen | Tool::Highlighter => self.drag = Some(Drag::Stroke(vec![pnt])),
+            Tool::Step => {
+                self.push_undo();
+                let n = self.overs.iter().filter_map(|o| if let Shape::Step { n, .. } = o.a.shape { Some(n) } else { None }).max().unwrap_or(0) + 1;
+                let (start, end) = self.default_span();
+                self.overs.push(Over { a: Annot { shape: Shape::Step { at: pnt, n }, color: self.color, weight: self.weight, k: self.k, style: self.style }, start, end });
+                self.sel = Some(Sel::Over(self.overs.len() - 1));
             }
             _ => self.drag = Some(Drag::Draw(pnt, pnt)),
         }
@@ -1318,6 +1425,14 @@ impl VEditor {
         match &mut drag {
             Drag::Scrub => self.set_t(self.x_to_t(hwnd, fx)),
             Drag::Draw(_, b) => *b = self.to_src(hwnd, fx, y as f32),
+            Drag::Stroke(pts) => {
+                let p2 = self.to_src(hwnd, fx, y as f32);
+                if let Some(l) = pts.last() {
+                    if (l.0 - p2.0).abs() + (l.1 - p2.1).abs() >= 1.5 {
+                        pts.push(p2);
+                    }
+                }
+            }
             Drag::MoveOver { idx, last } => {
                 let pnt = self.to_src(hwnd, fx, y as f32);
                 let (dx, dy) = (pnt.0 - last.0, pnt.1 - last.1);
@@ -1394,11 +1509,21 @@ impl VEditor {
         unsafe {
             let _ = ReleaseCapture();
         }
+        if let Some(Drag::Stroke(pts)) = &self.drag {
+            if pts.len() > 1 {
+                let shape = if self.tool == Tool::Highlighter { Shape::Highlighter(pts.clone()) } else { Shape::Pen(pts.clone()) };
+                let (start, end) = self.default_span();
+                self.push_undo();
+                self.overs.push(Over { a: Annot { shape, color: self.color, weight: self.weight, k: self.k, style: self.style }, start, end });
+                self.sel = Some(Sel::Over(self.overs.len() - 1));
+            }
+            self.drag = None;
+        }
         if let Some(Drag::Draw(a, b)) = self.drag.take() {
             let small = (a.0 - b.0).abs() < 4.0 && (a.1 - b.1).abs() < 4.0;
             let (start, end) = self.default_span();
-            let (color, weight, k) = (self.color, self.weight, self.k);
-            let mk = |shape| Annot { shape, color, weight, k };
+            let (color, weight, k, style) = (self.color, self.weight, self.k, self.style);
+            let mk = |shape| Annot { shape, color, weight, k, style };
             match self.tool {
                 Tool::Arrow if !small => {
                     self.push_undo();
@@ -1410,10 +1535,15 @@ impl VEditor {
                     self.overs.push(Over { a: mk(Shape::Rect(a, b)), start, end });
                     self.sel = Some(Sel::Over(self.overs.len() - 1));
                 }
+                Tool::Spotlight if !small => {
+                    self.push_undo();
+                    self.overs.push(Over { a: mk(Shape::Spotlight(a, b)), start, end });
+                    self.sel = Some(Sel::Over(self.overs.len() - 1));
+                }
                 Tool::Blur if !small => {
                     let r = Rect::from_points(a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32);
                     self.push_undo();
-                    self.overs.push(Over { a: Annot { shape: Shape::Blur { r, patch: Rc::new(Image::new(0, 0)) }, color: 0, weight: 0, k: 1.0 }, start: 0.0, end: self.total() });
+                    self.overs.push(Over { a: Annot { shape: Shape::Blur { r, patch: Rc::new(Image::new(0, 0)) }, color: 0, weight: 0, k: 1.0, style: 0 }, start: 0.0, end: self.total() });
                     self.sel = Some(Sel::Over(self.overs.len() - 1));
                     toast::show("Blur added for the whole video", "Drag its ends in the timeline to shorten it", Badge::Info, None);
                 }
@@ -1451,7 +1581,13 @@ impl VEditor {
             return false;
         }
         if ctrl {
+            if vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS || vk == VK_SUBTRACT {
+                self.zoom_timeline(if vk == VK_OEM_PLUS || vk == VK_ADD { 1.5 } else { 1.0 / 1.5 }, self.t);
+                win::invalidate(hwnd);
+                return true;
+            }
             match vk.0 as u8 {
+                b'0' => self.view_len = 0.0,
                 b'Z' if win::shift() => self.redo(),
                 b'Z' => self.undo(),
                 b'Y' => self.redo(),
@@ -1463,6 +1599,21 @@ impl VEditor {
         }
         let frame = 1.0 / self.info.fps;
         match vk {
+            VK_TAB => {
+                let n = self.items(hwnd).len();
+                self.kfocus = Some(match (self.kfocus, win::shift()) {
+                    (None, false) => 0,
+                    (None, true) => n - 1,
+                    (Some(i), false) => (i + 1) % n,
+                    (Some(i), true) => (i + n - 1) % n,
+                });
+            }
+            VK_RETURN | VK_SPACE if self.kfocus.is_some() => {
+                if let Some((it, _)) = self.items(hwnd).get(self.kfocus.unwrap()).copied() {
+                    self.press(hwnd, it);
+                }
+            }
+            VK_ESCAPE if self.kfocus.is_some() => self.kfocus = None,
             VK_SPACE => self.play(hwnd, !self.playing),
             VK_LEFT => {
                 self.play(hwnd, false);
@@ -1496,6 +1647,10 @@ impl VEditor {
                     b'B' => Some(Tool::Blur),
                     b'Z' => Some(Tool::Zoom),
                     b'C' => Some(Tool::Crop),
+                    b'P' => Some(Tool::Pen),
+                    b'H' => Some(Tool::Highlighter),
+                    b'N' => Some(Tool::Step),
+                    b'L' => Some(Tool::Spotlight),
                     _ => None,
                 };
                 if let Some(t) = tool {
@@ -1595,6 +1750,10 @@ impl Handler for VEditor {
                     let r = *Box::from_raw(lp.0 as *mut Result<PathBuf, String>);
                     let _ = KillTimer(Some(hwnd), TIMER_PROGRESS);
                     let gif = self.export.take().map(|e| e.gif).unwrap_or(false);
+                    match &r {
+                        Ok(p) => info!("exported {}", p.display()),
+                        Err(e) => warn!("export failed: {e}"),
+                    }
                     match r {
                         Ok(p) => {
                             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1640,6 +1799,24 @@ impl Handler for VEditor {
                 WM_MOUSEMOVE => {
                     let (x, y) = util::lparam_point(lp);
                     self.on_move(hwnd, x, y);
+                    Some(LRESULT(0))
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f64 / 120.0;
+                    let (sx, sy) = util::lparam_point(lp);
+                    let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    let (_, ruler, _, lane) = self.timeline(hwnd);
+                    if (pt.y as f32) >= ruler.top && (pt.y as f32) <= lane.bottom {
+                        if win::ctrl() {
+                            let anchor = self.x_to_t(hwnd, pt.x as f32);
+                            self.zoom_timeline(1.25f64.powf(delta), anchor);
+                        } else if self.view_len > 0.0 {
+                            let (start, len) = self.view();
+                            self.view_start = (start - delta * len * 0.15).max(0.0);
+                        }
+                        win::invalidate(hwnd);
+                    }
                     Some(LRESULT(0))
                 }
                 WM_LBUTTONUP => {
@@ -1712,6 +1889,7 @@ pub fn open(path: &Path) {
     let mut dec = match Decoder::open(path) {
         Ok(d) => d,
         Err(e) => {
+            warn!("couldn't open video {}: {}", path.display(), e.message());
             unsafe {
                 MessageBoxW(None, &util::hstr(&format!("Couldn't open the video:\n\n{}", e.message())), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
             }
@@ -1760,6 +1938,7 @@ pub fn open(path: &Path) {
         tool: Tool::Select,
         color: PALETTE[0],
         weight: 1,
+        style: 0,
         k: s,
         undo: vec![],
         redo: vec![],
@@ -1770,6 +1949,10 @@ pub fn open(path: &Path) {
         export: None,
         rt: None,
         cache: BitmapCache::default(),
+        view_start: 0.0,
+        view_len: 0.0,
+        player: None,
+        kfocus: None,
     };
     let title = format!("{} – Snip", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     let hwnd = win::create("SnipVideoEditor", WINDOW_EX_STYLE(0), style, &title, work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h, None, ed);
@@ -1805,4 +1988,121 @@ mod tests {
         let mid = view_at(2.0, crop, &z);
         assert_eq!(mid, (100.0, 100.0, 200.0, 100.0));
     }
+}
+
+// ---- Sound during preview ------------------------------------------------------------------
+
+/// Plays the edited audio (cuts, speed and volume applied) from an output time, on a
+/// background thread, through the default speakers. Dropping it stops playback.
+struct AudioPreview {
+    stop: Arc<AtomicBool>,
+}
+
+impl AudioPreview {
+    fn start(path: PathBuf, segs: Vec<Seg>, volume: f32, from: f64) -> AudioPreview {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            media::startup();
+            if let Err(e) = play(&path, &segs, volume, from, &s2) {
+                crate::warn!("preview audio: {e}");
+            }
+        });
+        AudioPreview { stop }
+    }
+}
+
+impl Drop for AudioPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn play(path: &Path, segs: &[Seg], volume: f32, from: f64, stop: &AtomicBool) -> Result<(), String> {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    let mut reader = media::AudioReader::open(path).ok_or("no audio track")?;
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message().to_string())?;
+        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|e| e.message().to_string())?;
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(|e| e.message().to_string())?;
+        let wf = client.GetMixFormat().map_err(|e| e.message().to_string())?;
+        let (rate, channels, bits) = ((*wf).nSamplesPerSec, (*wf).nChannels as usize, (*wf).wBitsPerSample);
+        let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, wf, None);
+        CoTaskMemFree(Some(wf as *const _));
+        init.map_err(|e| e.message().to_string())?;
+        // The shared-mode mix format is 32-bit float on practically every PC.
+        if bits != 32 {
+            return Err("unsupported output format".into());
+        }
+        let render: IAudioRenderClient = client.GetService().map_err(|e| e.message().to_string())?;
+        let buf_frames = client.GetBufferSize().map_err(|e| e.message().to_string())?;
+
+        // Produce the edited stream in 0.25 s pieces, converted to the device's rate/channels.
+        let mut pending: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+        let mut cursor = from;
+        let total_out = total(segs);
+        let ratio = 48_000.0 / rate as f64;
+        let mut started = false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // Keep about half a second ready.
+            while pending.len() < rate as usize * channels / 2 && cursor < total_out {
+                let Some((i, src)) = out_to_src(segs, cursor) else { break };
+                let seg = segs[i];
+                let seg_end_out = seg_out_start(segs, i) + seg.out_len();
+                let piece_out = (seg_end_out - cursor).min(0.25).max(0.0);
+                if piece_out <= 1e-6 {
+                    cursor = seg_end_out + 1e-6;
+                    continue;
+                }
+                let raw = reader.read(src, src + piece_out * seg.speed);
+                // Speed and device rate in one linear resample: output frame j comes from
+                // input position j * speed * 48000 / rate.
+                let frames_in = raw.len() / 2;
+                let step = seg.speed * ratio;
+                let n_out = (piece_out * rate as f64).round() as usize;
+                for j in 0..n_out {
+                    let x = j as f64 * step;
+                    let k = (x as usize).min(frames_in.saturating_sub(1));
+                    let f = (x - k as f64) as f32;
+                    for c in 0..channels {
+                        let ch = c.min(1);
+                        let a0 = raw.get(k * 2 + ch).copied().unwrap_or(0.0);
+                        let a1 = raw.get((k + 1) * 2 + ch).copied().unwrap_or(a0);
+                        pending.push_back(if c < 2 { (a0 + (a1 - a0) * f) * volume } else { 0.0 });
+                    }
+                }
+                cursor += piece_out;
+            }
+            let padding = client.GetCurrentPadding().unwrap_or(0);
+            let room = (buf_frames - padding) as usize;
+            let frames = room.min(pending.len() / channels);
+            if frames > 0 {
+                if let Ok(p) = render.GetBuffer(frames as u32) {
+                    let out = std::slice::from_raw_parts_mut(p as *mut f32, frames * channels);
+                    for o in out.iter_mut() {
+                        *o = pending.pop_front().unwrap_or(0.0);
+                    }
+                    let _ = render.ReleaseBuffer(frames as u32, 0);
+                }
+                if !started {
+                    let _ = client.Start();
+                    started = true;
+                }
+            } else if pending.is_empty() && cursor >= total_out {
+                // Let the last of the buffer play out.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = client.Stop();
+    }
+    Ok(())
 }

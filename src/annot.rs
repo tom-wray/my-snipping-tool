@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_DRAW_TEXT_OPTIONS_NONE};
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS};
 
 use crate::gfx::{self, pt, Align, Painter};
@@ -24,7 +26,11 @@ pub enum Tool {
     Text,
     Step,
     Blur,
+    Spotlight,
+    Magnify,
     Crop,
+    /// Drag an area to copy its text (temporary tool behind the editor's OCR button).
+    Ocr,
 }
 
 pub type P = (f32, f32);
@@ -40,14 +46,21 @@ pub enum Shape {
     Text { at: P, text: String },
     Step { at: P, n: u32 },
     Blur { r: Rect, patch: Rc<Image> },
+    /// Darkens everything except this area.
+    Spotlight(P, P),
+    /// A round lens at `at` showing `src` (the area under it) enlarged 2×.
+    Magnify { at: P, r: f32, src: Rc<Image> },
 }
 
 #[derive(Clone)]
 pub struct Annot {
     pub shape: Shape,
     pub color: u32,
-    /// Thickness level 0..=2.
+    /// Size level 0..=3 (stroke width, text size).
     pub weight: usize,
+    /// Look variant: shapes 0 outline / 1 tinted fill / 2 solid; arrows 0 normal / 1 double /
+    /// 2 open head; lines 0 solid / 1 dashed / 2 dotted; text 0 outlined / 1 on a label / 2 plain.
+    pub style: u8,
     /// Display scaling of the captured screen (1.5 at 150%), so strokes look the same
     /// thickness as on screen.
     pub k: f32,
@@ -56,16 +69,18 @@ pub struct Annot {
 /// The editor's colour palette (Fluent-ish, readable on screenshots).
 pub const PALETTE: [u32; 8] = [0xE81123, 0xFF8C00, 0xFFD400, 0x16C60C, 0x0078D4, 0x8764B8, 0xFFFFFF, 0x1B1B1B];
 
+pub const SIZES: usize = 4;
+
 pub fn stroke_w(weight: usize) -> f32 {
-    [3.0, 5.0, 9.0][weight.min(2)]
+    [2.5, 4.0, 7.0, 11.0][weight.min(SIZES - 1)]
 }
 
 pub fn text_size(weight: usize) -> f32 {
-    [18.0, 26.0, 40.0][weight.min(2)]
+    [16.0, 22.0, 32.0, 48.0][weight.min(SIZES - 1)]
 }
 
 pub fn step_radius(weight: usize) -> f32 {
-    [13.0, 17.0, 24.0][weight.min(2)]
+    [12.0, 15.0, 20.0, 27.0][weight.min(SIZES - 1)]
 }
 
 fn norm(a: P, b: P) -> D2D_RECT_F {
@@ -122,6 +137,8 @@ impl Annot {
                 D2D_RECT_F { left: at.0 - r, top: at.1 - r, right: at.0 + r, bottom: at.1 + r }
             }
             Shape::Blur { r, .. } => D2D_RECT_F { left: r.x as f32, top: r.y as f32, right: r.right() as f32, bottom: r.bottom() as f32 },
+            Shape::Spotlight(a, b) => norm(*a, *b),
+            Shape::Magnify { at, r, .. } => D2D_RECT_F { left: at.0 - r, top: at.1 - r, right: at.0 + r, bottom: at.1 + r },
         }
     }
 
@@ -131,17 +148,19 @@ impl Annot {
         let seg = |a: P, b: P| dist_to_segment((x, y), a, b) <= tol;
         match &self.shape {
             Shape::Arrow(a, b) | Shape::Line(a, b) => seg(*a, *b),
-            Shape::Rect(a, b) => {
+            Shape::Rect(a, b) if self.style > 0 => gfx::rect_contains(&norm(*a, *b), x, y),
+            Shape::Rect(a, b) | Shape::Spotlight(a, b) => {
                 let r = norm(*a, *b);
                 let (tl, tr, br, bl) = ((r.left, r.top), (r.right, r.top), (r.right, r.bottom), (r.left, r.bottom));
                 seg(tl, tr) || seg(tr, br) || seg(br, bl) || seg(bl, tl)
             }
+            Shape::Magnify { at, r, .. } => ((x - at.0).powi(2) + (y - at.1).powi(2)).sqrt() <= *r,
             Shape::Ellipse(a, b) => {
                 let r = norm(*a, *b);
                 let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
                 let (rx, ry) = (((r.right - r.left) / 2.0).max(1.0), ((r.bottom - r.top) / 2.0).max(1.0));
                 let d = (((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2)).sqrt();
-                (d - 1.0).abs() * rx.min(ry) <= tol
+                (d - 1.0).abs() * rx.min(ry) <= tol || (self.style > 0 && d <= 1.0)
             }
             Shape::Pen(pts) | Shape::Highlighter(pts) => {
                 let extra = if matches!(self.shape, Shape::Highlighter(_)) { self.hw() / 2.0 } else { 0.0 };
@@ -158,12 +177,13 @@ impl Annot {
             p.1 += dy;
         };
         match &mut self.shape {
-            Shape::Arrow(a, b) | Shape::Line(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) => {
+            Shape::Arrow(a, b) | Shape::Line(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Spotlight(a, b) => {
                 m(a);
                 m(b);
             }
             Shape::Pen(pts) | Shape::Highlighter(pts) => pts.iter_mut().for_each(m),
-            Shape::Text { at, .. } | Shape::Step { at, .. } => m(at),
+            // The magnified view is rebuilt by the editor after the move.
+            Shape::Text { at, .. } | Shape::Step { at, .. } | Shape::Magnify { at, .. } => m(at),
             Shape::Blur { r, .. } => {
                 // The pixelated patch is rebuilt by the editor after the move.
                 *r = r.offset(dx.round() as i32, dy.round() as i32);
@@ -175,7 +195,8 @@ impl Annot {
     pub fn is_degenerate(&self) -> bool {
         match &self.shape {
             Shape::Arrow(a, b) | Shape::Line(a, b) => (a.0 - b.0).abs() + (a.1 - b.1).abs() < 4.0,
-            Shape::Rect(a, b) | Shape::Ellipse(a, b) => (a.0 - b.0).abs() < 3.0 || (a.1 - b.1).abs() < 3.0,
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Spotlight(a, b) => (a.0 - b.0).abs() < 3.0 || (a.1 - b.1).abs() < 3.0,
+            Shape::Magnify { r, .. } => *r < 12.0,
             Shape::Pen(p) | Shape::Highlighter(p) => p.is_empty(),
             Shape::Text { text, .. } => text.trim().is_empty(),
             Shape::Step { .. } => false,
@@ -210,7 +231,7 @@ pub fn simplify(pts: &[P], eps: f32) -> Vec<P> {
 }
 
 fn highlighter_w(weight: usize) -> f32 {
-    [16.0, 24.0, 36.0][weight.min(2)]
+    [14.0, 20.0, 30.0, 42.0][weight.min(SIZES - 1)]
 }
 
 fn dist_to_segment(p: P, a: P, b: P) -> f32 {
@@ -281,18 +302,70 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
     let round = gfx::round_style();
     unsafe {
         match &a.shape {
-            Shape::Line(s, e) => p.line_styled(s.0, s.1, e.0, e.1, c, w, &round),
-            Shape::Arrow(s, e) => draw_arrow(p, *s, *e, c, w),
+            Shape::Line(s, e) => {
+                let style = match a.style {
+                    1 => gfx::stroke_style(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, D2D1_DASH_STYLE_DASH),
+                    2 => gfx::stroke_style(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, D2D1_DASH_STYLE_DOT),
+                    _ => round.clone(),
+                };
+                p.line_styled(s.0, s.1, e.0, e.1, c, w, &style);
+            }
+            Shape::Arrow(s, e) => match a.style {
+                1 => {
+                    let mid = ((s.0 + e.0) / 2.0, (s.1 + e.1) / 2.0);
+                    draw_arrow(p, mid, *e, c, w, false);
+                    draw_arrow(p, mid, *s, c, w, false);
+                }
+                2 => draw_arrow(p, *s, *e, c, w, true),
+                _ => draw_arrow(p, *s, *e, c, w, false),
+            },
             Shape::Rect(s, e) => {
                 let r = norm(*s, *e);
-                let g = gfx::path(&[(r.left, r.top), (r.right, r.top), (r.right, r.bottom), (r.left, r.bottom)], true, false);
-                if let Some(g) = g {
-                    p.geom_stroke(&g, c, w, Some(&round));
+                match a.style {
+                    1 => p.fill(r, theme::with_alpha(c, 0.22)),
+                    2 => p.fill(r, c),
+                    _ => {}
+                }
+                if a.style != 2 {
+                    let g = gfx::path(&[(r.left, r.top), (r.right, r.top), (r.right, r.bottom), (r.left, r.bottom)], true, false);
+                    if let Some(g) = g {
+                        p.geom_stroke(&g, c, w, Some(&round));
+                    }
                 }
             }
             Shape::Ellipse(s, e) => {
                 let r = norm(*s, *e);
-                p.ellipse_stroke((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0, c, w);
+                let (cx, cy, rx, ry) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, (r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
+                match a.style {
+                    1 => p.ellipse(cx, cy, rx, ry, theme::with_alpha(c, 0.22)),
+                    2 => p.ellipse(cx, cy, rx, ry, c),
+                    _ => {}
+                }
+                if a.style != 2 {
+                    p.ellipse_stroke(cx, cy, rx, ry, c, w);
+                }
+            }
+            Shape::Spotlight(..) => {} // drawn together by draw_all
+            Shape::Magnify { at, r, src } => {
+                let (cx, cy, r) = (at.0, at.1, *r);
+                p.ellipse(cx, cy + r * 0.04, r + 3.0, r + 3.0, theme::rgba(0x000000, 0.25));
+                if let (Some(b), Ok(geo)) = (cache.get(p, src), gfx::d2d().CreateEllipseGeometry(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r })) {
+                    let params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: gfx::rf(cx - r, cy - r, 2.0 * r, 2.0 * r),
+                        geometricMask: ManuallyDrop::new(Some(geo.into())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: gfx::identity(),
+                        opacity: 1.0,
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    p.rt.PushLayer(&params, None);
+                    p.rt.DrawBitmap(&b, Some(&gfx::rf(cx - r, cy - r, 2.0 * r, 2.0 * r)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    p.rt.PopLayer();
+                    let _ = ManuallyDrop::into_inner(params.geometricMask);
+                }
+                p.ellipse_stroke(cx, cy, r, r, theme::rgb(0xFFFFFF), (w * 0.8).max(2.0));
+                p.ellipse_stroke(cx, cy, r + w * 0.4, r + w * 0.4, c, (w * 0.5).max(1.5));
             }
             Shape::Pen(pts) => {
                 let pts = simplify(pts, 0.6);
@@ -314,6 +387,15 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
                     p.geom_stroke(&g, hc, hw, Some(&round));
                 }
             }
+            Shape::Text { at, text } if a.style == 1 => {
+                // On a rounded label in the chosen colour.
+                let (tw, th) = text_extent(text, a.ts());
+                let pad = a.ts() * 0.35;
+                let bg = gfx::rf(at.0 - pad, at.1 - pad * 0.6, tw + 2.0 * pad, th + 1.2 * pad);
+                p.round(bg, pad, c);
+                let fmt = gfx::text_format_ex(a.ts(), 600, Align::Left, true);
+                p.rt.DrawText(&util::utf16(text), &fmt, &gfx::rf(at.0, at.1, 100000.0, 100000.0), p.b(contrast_text(a.color)), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
             Shape::Text { at, text } => {
                 let fmt = gfx::text_format_ex(a.ts(), 600, Align::Left, true);
                 let r = gfx::rf(at.0, at.1, 100000.0, 100000.0);
@@ -321,7 +403,8 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
                 // A thin outline in a contrasting colour keeps text readable on busy screenshots.
                 let outline = if contrast_text(a.color).r > 0.5 { theme::rgba(0x000000, 0.55) } else { theme::rgba(0xFFFFFF, 0.65) };
                 let o = (a.ts() / 18.0).max(1.0);
-                for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] {
+                let outlines: &[(f32, f32)] = if a.style == 2 { &[] } else { &[(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] };
+                for &(dx, dy) in outlines {
                     p.rt.DrawText(&ws, &fmt, &gfx::rf(r.left + dx, r.top + dy, 100000.0, 100000.0), p.b(outline), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 p.rt.DrawText(&ws, &fmt, &r, p.b(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -345,7 +428,35 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
     }
 }
 
-fn draw_arrow(p: &Painter, s: P, e: P, c: D2D1_COLOR_F, w: f32) {
+/// Draws annotations in order, with all spotlights combined into one dimmed layer underneath
+/// the other annotations (so overlapping spotlights don't darken each other).
+pub fn draw_all<'a>(p: &Painter, annots: impl Iterator<Item = &'a Annot> + Clone, cache: &mut BitmapCache) {
+    let spots: Vec<D2D_RECT_F> = annots
+        .clone()
+        .filter_map(|a| if let Shape::Spotlight(s, e) = a.shape { Some(norm(s, e)) } else { None })
+        .collect();
+    if !spots.is_empty() {
+        unsafe {
+            if let Ok(outer) = gfx::d2d().CreateRectangleGeometry(&gfx::rf(-1.0e6, -1.0e6, 2.0e6, 2.0e6)) {
+                let mut geo: ID2D1Geometry = outer.into();
+                for r in &spots {
+                    let Ok(hole) = gfx::d2d().CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: *r, radiusX: 6.0, radiusY: 6.0 }) else { continue };
+                    let Ok(path) = gfx::d2d().CreatePathGeometry() else { continue };
+                    let Ok(sink) = path.Open() else { continue };
+                    if geo.CombineWithGeometry(&hole, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink).is_ok() && sink.Close().is_ok() {
+                        geo = path.into();
+                    }
+                }
+                p.rt.FillGeometry(&geo, p.b(theme::rgba(0x000000, 0.55)), None);
+            }
+        }
+    }
+    for a in annots {
+        draw(p, a, cache);
+    }
+}
+
+fn draw_arrow(p: &Painter, s: P, e: P, c: D2D1_COLOR_F, w: f32, open: bool) {
     let (dx, dy) = (e.0 - s.0, e.1 - s.1);
     let len = (dx * dx + dy * dy).sqrt();
     if len < 1.0 {
@@ -358,6 +469,14 @@ fn draw_arrow(p: &Painter, s: P, e: P, c: D2D1_COLOR_F, w: f32) {
     let left = (base.0 - uy * half, base.1 + ux * half);
     let right = (base.0 + uy * half, base.1 - ux * half);
     // Shaft stops inside the head so the round cap doesn't poke through the tip.
+    if open {
+        // A simple open chevron head.
+        p.line_styled(s.0, s.1, e.0, e.1, c, w, &gfx::round_style());
+        if let Some(g) = gfx::path(&[left, e, right], false, false) {
+            p.geom_stroke(&g, c, w, Some(&gfx::round_style()));
+        }
+        return;
+    }
     let shaft_end = (e.0 - ux * head * 0.8, e.1 - uy * head * 0.8);
     p.line_styled(s.0, s.1, shaft_end.0, shaft_end.1, c, w, &gfx::round_style());
     if let Some(g) = gfx::path(&[e, left, (e.0 - ux * head * 0.82, e.1 - uy * head * 0.82), right], true, true) {
