@@ -45,6 +45,9 @@ pub enum Mode {
 
 pub struct Selection {
     pub image: Image,
+    /// Ctrl was held when the selection was made: do the opposite of the after-capture
+    /// setting (by default, copy to the clipboard without opening the editor).
+    pub flip: bool,
     /// Where it was on the virtual desktop.
     pub rect: Rect,
 }
@@ -274,7 +277,7 @@ impl Overlay {
             let local: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - r.x as f32, y - r.y as f32)).collect();
             image.mask_polygon(&local);
         }
-        let sel = Selection { image, rect: r.offset(self.origin.0, self.origin.1) };
+        let sel = Selection { image, flip: win::ctrl(), rect: r.offset(self.origin.0, self.origin.1) };
         self.close(hwnd);
         crate::on_selection(self.purpose, sel);
     }
@@ -576,10 +579,10 @@ impl Overlay {
             (Purpose::Color, _) => "Click to copy a colour  ·  C copies  ·  arrow keys nudge  ·  Esc cancels",
             (Purpose::Scroll, _) => "Select the area to scroll  ·  Esc cancels",
             (Purpose::Text, _) => "Select the text to copy  ·  Esc cancels",
-            (_, Mode::Region) => "Drag to select  ·  click a window  ·  Esc cancels",
-            (_, Mode::Freeform) => "Draw around what you want  ·  Esc cancels",
-            (_, Mode::Window) => "Click a window  ·  Esc cancels",
-            (_, Mode::Screen) => "Click a screen  ·  Esc cancels",
+            (_, Mode::Region) => "Drag to select  ·  click a window  ·  hold Ctrl to just copy  ·  Esc cancels",
+            (_, Mode::Freeform) => "Draw around what you want  ·  hold Ctrl to just copy  ·  Esc cancels",
+            (_, Mode::Window) => "Click a window  ·  hold Ctrl to just copy  ·  Esc cancels",
+            (_, Mode::Screen) => "Click a screen  ·  hold Ctrl to just copy  ·  Esc cancels",
         };
         let (tw, _) = gfx::measure(hint, 12.0 * s, 400);
         let w = tw + 24.0 * s;

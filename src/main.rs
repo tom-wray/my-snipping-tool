@@ -277,13 +277,13 @@ fn capture_screen_now() {
     let c = util::cursor_pos();
     let m = capture::monitor_at(&capture::monitors(), c.x, c.y);
     let image = capture::grab(m.rect);
-    on_selection(Purpose::Capture, Selection { image, rect: m.rect });
+    on_selection(Purpose::Capture, Selection { image, flip: false, rect: m.rect });
 }
 
 /// Called by the overlay when an area has been chosen.
 pub fn on_selection(purpose: Purpose, sel: Selection) {
     match purpose {
-        Purpose::Capture => finish_capture(sel.image, Some(sel.rect)),
+        Purpose::Capture => finish_capture(sel.image, Some(sel.rect), sel.flip),
         Purpose::Text => {
             toast::show("Reading text…", "", Badge::Info, None);
             ocr::recognize_async(sel.image, post_ocr_result);
@@ -300,16 +300,18 @@ pub fn on_selection(purpose: Purpose, sel: Selection) {
     }
 }
 
-fn finish_capture(img: Image, rect: Option<Rect>) {
+/// `flip` (Ctrl held while selecting) swaps "open the editor" and "just copy".
+fn finish_capture(img: Image, rect: Option<Rect>, flip: bool) {
     let s = settings::get();
     save::add_to_history(img.clone());
-    let copy = s.copy_on_capture || s.after_capture == AfterCapture::Clipboard;
-    if copy {
+    let just_copy = (s.after_capture == AfterCapture::Clipboard) != flip;
+    if s.copy_on_capture || just_copy {
         clipboard::set_image(app_hwnd(), &img);
     }
-    match s.after_capture {
-        AfterCapture::Clipboard => toast::show("Copied to clipboard", "", Badge::Check, None),
-        AfterCapture::Editor => editor::open(img, rect),
+    if just_copy {
+        toast::show("Copied to clipboard", "", Badge::Check, None);
+    } else {
+        editor::open(img, rect);
     }
 }
 
@@ -523,7 +525,7 @@ impl Handler for App {
                 WM_SCROLL_DONE => {
                     let (img, rect) = *Box::from_raw(lp.0 as *mut (Option<Image>, Rect));
                     if let Some(img) = img {
-                        finish_capture(img, Some(rect));
+                        finish_capture(img, Some(rect), false);
                     }
                     Some(LRESULT(0))
                 }

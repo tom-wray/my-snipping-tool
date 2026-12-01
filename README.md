@@ -27,6 +27,7 @@ Clicking the tray icon also captures an area. Right-click it for delayed capture
 
 - `R` Rectangle, `F` Freeform, `W` Window, `S` Screen, `A` all screens.
 - The dropdown next to the mode buttons switches the capture type (screenshot, copy text, pick a colour, scrolling capture) and starts a 3, 5 or 10 second timer. The keys `X` (screenshot), `T` (text), `P` (colour) and `L` (scrolling) switch the type too.
+- Hold `Ctrl` while finishing a selection (releasing the drag or clicking a window or screen) to just copy it to the clipboard without opening the editor.
 - Arrow keys move the cursor by one pixel.
 - `C` copies the colour under the cursor and `M` turns the magnifier on or off.
 - `Esc` or right-click cancels.
