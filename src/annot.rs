@@ -48,6 +48,9 @@ pub struct Annot {
     pub color: u32,
     /// Thickness level 0..=2.
     pub weight: usize,
+    /// Display scaling of the captured screen (1.5 at 150%), so strokes look the same
+    /// thickness as on screen.
+    pub k: f32,
 }
 
 /// The editor's colour palette (Fluent-ish, readable on screenshots).
@@ -82,8 +85,21 @@ fn contrast_text(c: u32) -> D2D1_COLOR_F {
 }
 
 impl Annot {
+    pub fn sw(&self) -> f32 {
+        stroke_w(self.weight) * self.k
+    }
+    pub fn ts(&self) -> f32 {
+        text_size(self.weight) * self.k
+    }
+    pub fn sr(&self) -> f32 {
+        step_radius(self.weight) * self.k
+    }
+    pub fn hw(&self) -> f32 {
+        highlighter_w(self.weight) * self.k
+    }
+
     pub fn bounds(&self) -> D2D_RECT_F {
-        let pad = stroke_w(self.weight) * 2.0;
+        let pad = self.sw() * 2.0;
         let grow = |r: D2D_RECT_F, d: f32| D2D_RECT_F { left: r.left - d, top: r.top - d, right: r.right + d, bottom: r.bottom + d };
         match &self.shape {
             Shape::Arrow(a, b) | Shape::Line(a, b) | Shape::Rect(a, b) | Shape::Ellipse(a, b) => grow(norm(*a, *b), pad + 6.0),
@@ -98,11 +114,11 @@ impl Annot {
                 grow(r, pad * 2.0)
             }
             Shape::Text { at, text } => {
-                let (w, h) = text_extent(text, self.weight);
+                let (w, h) = text_extent(text, self.ts());
                 D2D_RECT_F { left: at.0 - 4.0, top: at.1 - 4.0, right: at.0 + w.max(12.0) + 4.0, bottom: at.1 + h + 4.0 }
             }
             Shape::Step { at, .. } => {
-                let r = step_radius(self.weight) + 2.0;
+                let r = self.sr() + 2.0;
                 D2D_RECT_F { left: at.0 - r, top: at.1 - r, right: at.0 + r, bottom: at.1 + r }
             }
             Shape::Blur { r, .. } => D2D_RECT_F { left: r.x as f32, top: r.y as f32, right: r.right() as f32, bottom: r.bottom() as f32 },
@@ -111,7 +127,7 @@ impl Annot {
 
     /// Whether (x, y) is on the annotation (with a little tolerance).
     pub fn hit(&self, x: f32, y: f32) -> bool {
-        let tol = stroke_w(self.weight) / 2.0 + 5.0;
+        let tol = self.sw() / 2.0 + 5.0;
         let seg = |a: P, b: P| dist_to_segment((x, y), a, b) <= tol;
         match &self.shape {
             Shape::Arrow(a, b) | Shape::Line(a, b) => seg(*a, *b),
@@ -128,7 +144,7 @@ impl Annot {
                 (d - 1.0).abs() * rx.min(ry) <= tol
             }
             Shape::Pen(pts) | Shape::Highlighter(pts) => {
-                let extra = if matches!(self.shape, Shape::Highlighter(_)) { highlighter_w(self.weight) / 2.0 } else { 0.0 };
+                let extra = if matches!(self.shape, Shape::Highlighter(_)) { self.hw() / 2.0 } else { 0.0 };
                 pts.windows(2).any(|w| dist_to_segment((x, y), w[0], w[1]) <= tol + extra)
                     || pts.first().map(|p| ((p.0 - x).powi(2) + (p.1 - y).powi(2)).sqrt() <= tol + extra).unwrap_or(false)
             }
@@ -181,12 +197,12 @@ fn dist_to_segment(p: P, a: P, b: P) -> f32 {
 }
 
 /// Width and height of a (possibly multi-line) text annotation.
-pub fn text_extent(text: &str, weight: usize) -> (f32, f32) {
+pub fn text_extent(text: &str, size: f32) -> (f32, f32) {
     unsafe {
-        let fmt = gfx::text_format_ex(text_size(weight), 600, Align::Left, true);
+        let fmt = gfx::text_format_ex(size, 600, Align::Left, true);
         let s = if text.is_empty() { " " } else { text };
         let Ok(layout) = gfx::dwrite().CreateTextLayout(&util::utf16(s), &fmt, 100000.0, 100000.0) else {
-            return (0.0, text_size(weight));
+            return (0.0, size);
         };
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = layout.GetMetrics(&mut m);
@@ -195,13 +211,13 @@ pub fn text_extent(text: &str, weight: usize) -> (f32, f32) {
 }
 
 /// Position of the caret after the last character of a text annotation, relative to its origin.
-pub fn caret_pos(text: &str, weight: usize) -> (f32, f32, f32) {
+pub fn caret_pos(text: &str, size: f32) -> (f32, f32, f32) {
     unsafe {
-        let fmt = gfx::text_format_ex(text_size(weight), 600, Align::Left, true);
+        let fmt = gfx::text_format_ex(size, 600, Align::Left, true);
         let s = format!("{text}\u{200B}");
         let w = util::utf16(&s);
         let Ok(layout) = gfx::dwrite().CreateTextLayout(&w, &fmt, 100000.0, 100000.0) else {
-            return (0.0, 0.0, text_size(weight));
+            return (0.0, 0.0, size);
         };
         let (mut x, mut y) = (0.0f32, 0.0f32);
         let mut m = DWRITE_HIT_TEST_METRICS::default();
@@ -236,7 +252,7 @@ impl BitmapCache {
 
 pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
     let c = theme::rgb(a.color);
-    let w = stroke_w(a.weight);
+    let w = a.sw();
     let round = gfx::round_style();
     unsafe {
         match &a.shape {
@@ -262,7 +278,7 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
             }
             Shape::Highlighter(pts) => {
                 let hc = theme::with_alpha(c, 0.42);
-                let hw = highlighter_w(a.weight);
+                let hw = a.hw();
                 let flat = gfx::stroke_style(
                     windows::Win32::Graphics::Direct2D::D2D1_CAP_STYLE_SQUARE,
                     windows::Win32::Graphics::Direct2D::D2D1_LINE_JOIN_ROUND,
@@ -275,19 +291,19 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
                 }
             }
             Shape::Text { at, text } => {
-                let fmt = gfx::text_format_ex(text_size(a.weight), 600, Align::Left, true);
+                let fmt = gfx::text_format_ex(a.ts(), 600, Align::Left, true);
                 let r = gfx::rf(at.0, at.1, 100000.0, 100000.0);
                 let ws = util::utf16(text);
                 // A thin outline in a contrasting colour keeps text readable on busy screenshots.
                 let outline = if contrast_text(a.color).r > 0.5 { theme::rgba(0x000000, 0.55) } else { theme::rgba(0xFFFFFF, 0.65) };
-                let o = (text_size(a.weight) / 18.0).max(1.0);
+                let o = (a.ts() / 18.0).max(1.0);
                 for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] {
                     p.rt.DrawText(&ws, &fmt, &gfx::rf(r.left + dx, r.top + dy, 100000.0, 100000.0), p.b(outline), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 p.rt.DrawText(&ws, &fmt, &r, p.b(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
             Shape::Step { at, n } => {
-                let r = step_radius(a.weight);
+                let r = a.sr();
                 p.ellipse(at.0, at.1 + r * 0.08, r + 1.0, r + 1.0, theme::rgba(0x000000, 0.25));
                 p.ellipse(at.0, at.1, r, r, c);
                 p.ellipse_stroke(at.0, at.1, r, r, theme::rgba(0xFFFFFF, 0.9), (r / 8.0).max(1.5));

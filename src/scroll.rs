@@ -154,3 +154,26 @@ fn run(area: Rect) -> Option<Image> {
     }
     Some(Image { w: area.w, h: out_h, px: out })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_shift_with_fixed_header() {
+        // 3 header rows, then content rows numbered 100.. that move up by 7 rows.
+        let frame = |offset: u64| -> Vec<u64> {
+            let mut v = vec![1, 2, 3];
+            v.extend((0..60).map(|i| 100 + offset + i));
+            v
+        };
+        let (dy, header, footer) = find_shift(&frame(0), &frame(7)).unwrap();
+        assert_eq!((dy, header, footer), (7, 3, 0));
+    }
+
+    #[test]
+    fn identical_frames_mean_end_of_page() {
+        let f: Vec<u64> = (0..50).collect();
+        assert!(find_shift(&f, &f).is_none());
+    }
+}

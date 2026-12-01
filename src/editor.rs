@@ -86,6 +86,8 @@ struct Editor {
     mouse: (i32, i32),
     space: bool,
     src: Option<Rect>,
+    /// Display scaling where the capture was taken; annotations are sized with it.
+    k: f32,
 }
 
 fn tool_icon(t: Tool) -> Icon {
@@ -553,8 +555,8 @@ impl Editor {
             }
             // Text caret.
             if let Some(i) = self.editing {
-                if let Some(Annot { shape: Shape::Text { at, text }, weight, color }) = self.annots.get(i) {
-                    let (cx, cy, ch) = annot::caret_pos(text, *weight);
+                if let Some(a @ Annot { shape: Shape::Text { at, text }, color, .. }) = self.annots.get(i) {
+                    let (cx, cy, ch) = annot::caret_pos(text, a.ts());
                     p.line(at.0 + cx + 1.0, at.1 + cy, at.0 + cx + 1.0, at.1 + cy + ch, theme::rgb(*color), 2.0 / self.zoom);
                 }
             }
@@ -787,10 +789,13 @@ impl Editor {
                 win::invalidate(hwnd);
                 return;
             }
-            let on_opener = matches!(self.item_at(hwnd, x, y), Some(Item::Style) | Some(Item::Resize));
+            let prev = self.flyout;
+            let opener = self.item_at(hwnd, x, y);
             self.flyout = Flyout::None;
             win::invalidate(hwnd);
-            if !on_opener {
+            // Clicking the button that opened the flyout just closes it.
+            let same = matches!((prev, opener), (Flyout::Style, Some(Item::Style)) | (Flyout::Resize, Some(Item::Resize)));
+            if same || !matches!(opener, Some(Item::Style) | Some(Item::Resize)) {
                 return;
             }
         }
@@ -836,15 +841,15 @@ impl Editor {
                 } else {
                     self.commit_text();
                     self.push_undo();
-                    let size = annot::text_size(self.weight);
-                    self.annots.push(Annot { shape: Shape::Text { at: (p.0, p.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight });
+                    let size = annot::text_size(self.weight) * self.k;
+                    self.annots.push(Annot { shape: Shape::Text { at: (p.0, p.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight, k: self.k });
                     self.editing = Some(self.annots.len() - 1);
                 }
             }
             Tool::Step => {
                 self.push_undo();
                 let n = self.next_step();
-                self.annots.push(Annot { shape: Shape::Step { at: p, n }, color: self.color, weight: self.weight });
+                self.annots.push(Annot { shape: Shape::Step { at: p, n }, color: self.color, weight: self.weight, k: self.k });
             }
             Tool::Crop => self.drag = Some(Drag::Crop(p, p)),
             Tool::Blur => self.drag = Some(Drag::BlurRect(p, p)),
@@ -857,7 +862,7 @@ impl Editor {
                     Tool::Pen => Shape::Pen(vec![p]),
                     _ => Shape::Highlighter(vec![p]),
                 };
-                self.drag = Some(Drag::Create(Annot { shape, color: self.color, weight: self.weight }));
+                self.drag = Some(Drag::Create(Annot { shape, color: self.color, weight: self.weight, k: self.k }));
             }
         }
         win::invalidate(hwnd);
@@ -936,7 +941,7 @@ impl Editor {
                 let r = Rect::from_points(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32);
                 if let Some((r, patch)) = self.blur_patch(r) {
                     self.push_undo();
-                    self.annots.push(Annot { shape: Shape::Blur { r, patch }, color: 0, weight: 0 });
+                    self.annots.push(Annot { shape: Shape::Blur { r, patch }, color: 0, weight: 0, k: self.k });
                 }
             }
             Some(Drag::Crop(a, b)) => {
@@ -1290,6 +1295,7 @@ pub fn open(img: Image, src: Option<Rect>) {
         mouse: (0, 0),
         space: false,
         src,
+        k: mon.scale(),
     };
     let hwnd = win::create("SnipEditor", WINDOW_EX_STYLE(0), style, "Snip", x, y, w, h, None, ed);
     theme::style_window(hwnd, &theme::current());

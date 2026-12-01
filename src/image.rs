@@ -173,3 +173,49 @@ impl Image {
         v
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: i32, h: i32, v: u8) -> Image {
+        let mut img = Image::new(w, h);
+        img.px.fill(v);
+        img
+    }
+
+    #[test]
+    fn crop_clips_to_bounds() {
+        let img = solid(10, 10, 255);
+        let c = img.crop(Rect::new(5, 5, 20, 20));
+        assert_eq!((c.w, c.h), (5, 5));
+    }
+
+    #[test]
+    fn freeform_mask_clears_outside() {
+        let mut img = solid(10, 10, 255);
+        img.mask_polygon(&[(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)]);
+        assert_eq!(img.px[(5 * 10 + 5) * 4 + 3], 255, "inside stays opaque");
+        assert_eq!(img.px[3], 0, "corner is cleared");
+        assert!(img.has_transparency());
+    }
+
+    #[test]
+    fn pixelate_averages_blocks() {
+        let mut img = Image::new(4, 4);
+        for (i, p) in img.px.chunks_exact_mut(4).enumerate() {
+            let v = if i % 2 == 0 { 0 } else { 200 };
+            p.copy_from_slice(&[v, v, v, 255]);
+        }
+        let out = img.pixelate(img.bounds(), 4);
+        assert!(out.px.chunks_exact(4).all(|p| p[0] == 100));
+    }
+
+    #[test]
+    fn resize_halves() {
+        let img = solid(8, 6, 50);
+        let r = img.resize(4, 3);
+        assert_eq!((r.w, r.h), (4, 3));
+        assert!(r.px.iter().all(|&v| v == 50));
+    }
+}

@@ -529,3 +529,19 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hotkeys() {
+        let (m, k) = parse_hotkey("Ctrl+Shift+PrintScreen").unwrap();
+        assert_eq!(k, VK_SNAPSHOT.0 as u32);
+        assert!(m.contains(MOD_CONTROL) && m.contains(MOD_SHIFT));
+        assert_eq!(parse_hotkey("alt+f12").unwrap().1, VK_F12.0 as u32);
+        assert_eq!(parse_hotkey("Win+S").unwrap().1, b'S' as u32);
+        assert!(parse_hotkey("").is_none());
+        assert!(parse_hotkey("Ctrl+Nope").is_none());
+    }
+}
