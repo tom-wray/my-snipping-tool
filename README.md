@@ -1,0 +1,116 @@
+# Snip
+
+A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
+
+- **Fast.** Snip waits in the notification area and opens a frozen-screen overlay as soon as you press the hotkey.
+- **Small.** A single exe that needs no runtime and no installer, and draws with Direct2D.
+- **Offline.** It contains no networking code, so it never uploads anything and never checks for updates.
+- **No admin rights.** It runs as your normal user.
+- **Multiple monitors.** It handles screens with different scaling, and a selection can span them.
+
+## Shortcuts
+
+| Hotkey | Action |
+|---|---|
+| `PrtSc` | Capture an area. Drag to select an area, click a window, or click empty desktop for that screen |
+| `Shift+PrtSc` | Capture the screen under the cursor straight away |
+| `Alt+PrtSc` | Capture a window |
+| `Ctrl+PrtSc` | Copy text from the screen (OCR) |
+| `Ctrl+Shift+PrtSc` | Pick a colour (copies the hex code) |
+| `Ctrl+Alt+PrtSc` | Scrolling capture |
+
+Clicking the tray icon also captures an area. Right-click it for delayed capture, recent captures, settings and more.
+
+> Windows 11 uses `PrtSc` for its own Snipping Tool by default. If Snip says the key is already in use, turn off **Settings → Accessibility → Keyboard → "Use the Print screen key to open screen capture"**, then choose **Reload settings** from Snip's tray menu.
+
+### In the overlay
+
+- `R` Rectangle, `F` Freeform, `W` Window, `S` Screen, `A` all screens.
+- Arrow keys move the cursor by one pixel.
+- `C` copies the colour under the cursor and `M` turns the magnifier on or off.
+- `Esc` or right-click cancels.
+
+### In the editor
+
+**Tools**
+
+| Key | Tool |
+|---|---|
+| `V` | Select / move |
+| `A` | Arrow |
+| `L` | Line |
+| `R` | Rectangle |
+| `E` | Ellipse |
+| `P` | Pen |
+| `H` | Highlighter |
+| `T` | Text |
+| `N` | Numbered step |
+| `B` | Blur |
+| `C` | Crop |
+
+Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
+
+**Style and editing**
+
+| Key | Action |
+|---|---|
+| `1`–`8` | Choose a colour |
+| `[` / `]` | Thinner / thicker |
+| `Delete` | Remove the selected annotation |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+
+**Output**
+
+| Key | Action |
+|---|---|
+| `Enter` or `Ctrl+C` | Copy (and close) |
+| `Ctrl+S` | Save |
+| `Ctrl+Shift+S` | Save as |
+| `Ctrl+P` | Pin on top of other windows |
+| `Ctrl+T` | Copy text (OCR) |
+
+**View**
+
+| Key | Action |
+|---|---|
+| `Ctrl+scroll` | Zoom |
+| `Ctrl+0` | Fit the image to the window |
+| `Ctrl+1` | Zoom to 100% |
+| `Space`+drag or middle-drag | Pan |
+
+### Pinned captures
+
+- Drag to move.
+- Scroll to zoom, and `Ctrl+scroll` to change the transparency.
+- Double-click or press `Esc` to close.
+- Right-click for copy, save and opacity.
+
+## Settings
+
+Settings are stored in `settings.ini` next to `Snip.exe`. Use **Edit settings** in the tray menu to open the file, then **Reload settings** to apply your changes. In the file you can:
+
+- change any hotkey, or leave it empty to turn it off
+- choose whether a capture opens the editor or only copies to the clipboard
+- set the save folder and choose PNG or JPG
+- set the size of the capture history
+- choose the light, dark or system theme
+
+Every capture is also kept in a `history` folder; the number of captures kept is set in `settings.ini`. Open them from **Recent captures** in the tray menu.
+
+## Building
+
+```bash
+cargo build --release
+```
+
+This produces `target/release/Snip.exe`. Every push is also built on GitHub Actions, and the exe can be downloaded from the run's **Artifacts**.
+
+## Security notes
+
+Things to know if you run Snip on a managed work laptop:
+
+- **No network access.** Snip only reads the screen and writes to the clipboard and to files you choose.
+- **Standard hotkeys.** Global shortcuts use `RegisterHotKey`. Snip does not install a keyboard hook, so it never sees your other keystrokes.
+- **No elevation.** The manifest asks for `asInvoker`, so Snip never requests admin rights.
+- **Startup is opt-in.** "Start with Windows" is off until you turn it on. It writes a single entry to `HKCU\...\Run`.
+- **Unsigned exe.** SmartScreen may warn on the first run: choose *More info → Run anyway*.

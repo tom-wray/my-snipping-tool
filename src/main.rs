@@ -1,0 +1,531 @@
+//! Snip: a fast screenshot tool for Windows.
+//!
+//! The app lives in the notification area. Global hotkeys open a frozen-screen overlay in a few
+//! milliseconds; nothing has to start up when you press the key.
+
+#![windows_subsystem = "windows"]
+
+mod annot;
+mod capture;
+mod clipboard;
+mod editor;
+mod gfx;
+mod icons;
+mod image;
+mod ocr;
+mod overlay;
+mod pin;
+mod save;
+mod scroll;
+mod settings;
+mod theme;
+mod toast;
+mod util;
+mod win;
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::image::Image;
+use crate::overlay::{Mode, Purpose, Selection};
+use crate::settings::AfterCapture;
+use crate::toast::Badge;
+use crate::util::Rect;
+use crate::win::Handler;
+
+const APP_CLASS: &str = "SnipApp";
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_OCR_DONE: u32 = WM_APP + 2;
+const WM_SCROLL_DONE: u32 = WM_APP + 3;
+const WM_REMOTE: u32 = WM_APP + 4;
+
+// Commands (tray menu ids, hotkey ids and remote commands share these).
+const CMD_REGION: usize = 1;
+const CMD_SCREEN: usize = 2;
+const CMD_WINDOW: usize = 3;
+const CMD_TEXT: usize = 4;
+const CMD_COLOR: usize = 5;
+const CMD_SCROLL: usize = 6;
+const CMD_DELAY3: usize = 20;
+const CMD_DELAY5: usize = 21;
+const CMD_DELAY10: usize = 22;
+const CMD_OPEN_FOLDER: usize = 30;
+const CMD_OPEN_HISTORY: usize = 31;
+const CMD_SETTINGS: usize = 32;
+const CMD_RELOAD: usize = 33;
+const CMD_STARTUP: usize = 34;
+const CMD_OPEN_IMAGE: usize = 35;
+const CMD_EXIT: usize = 40;
+const CMD_RECENT: usize = 100; // +index
+
+const TIMER_DELAY: usize = 1;
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static APP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn app_hwnd() -> HWND {
+    HWND(APP_HWND.load(Ordering::Relaxed) as *mut _)
+}
+
+struct App {
+    taskbar_created: u32,
+    recent: Vec<std::path::PathBuf>,
+}
+
+fn add_tray(hwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: win::app_icon(false),
+        ..Default::default()
+    };
+    let tip = util::utf16("Snip — click or press PrtSc to capture");
+    nid.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// Parses "Ctrl+Shift+PrintScreen" into modifiers and a virtual key.
+fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut mods = MOD_NOREPEAT;
+    let mut key = None;
+    for part in s.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "windows" => mods |= MOD_WIN,
+            k => {
+                key = Some(match k {
+                    "printscreen" | "prtsc" | "print" | "snapshot" => VK_SNAPSHOT.0 as u32,
+                    "insert" | "ins" => VK_INSERT.0 as u32,
+                    "delete" | "del" => VK_DELETE.0 as u32,
+                    "home" => VK_HOME.0 as u32,
+                    "end" => VK_END.0 as u32,
+                    "pageup" => VK_PRIOR.0 as u32,
+                    "pagedown" => VK_NEXT.0 as u32,
+                    "pause" => VK_PAUSE.0 as u32,
+                    "scrolllock" => VK_SCROLL.0 as u32,
+                    "space" => VK_SPACE.0 as u32,
+                    _ if k.len() == 1 && k.chars().next().unwrap().is_ascii_alphanumeric() => {
+                        k.chars().next().unwrap().to_ascii_uppercase() as u32
+                    }
+                    _ if k.starts_with('f') && k[1..].parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false) => {
+                        VK_F1.0 as u32 + k[1..].parse::<u32>().unwrap() - 1
+                    }
+                    _ => return None,
+                });
+            }
+        }
+    }
+    key.map(|k| (mods, k))
+}
+
+/// (Re)registers all hotkeys. Returns the ones that could not be registered.
+fn register_hotkeys(hwnd: HWND) -> Vec<String> {
+    let s = settings::get();
+    let mut failed = vec![];
+    for (id, combo) in [
+        (CMD_REGION, &s.hk_region),
+        (CMD_SCREEN, &s.hk_screen),
+        (CMD_WINDOW, &s.hk_window),
+        (CMD_TEXT, &s.hk_ocr),
+        (CMD_COLOR, &s.hk_color),
+        (CMD_SCROLL, &s.hk_scroll),
+    ] {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), id as i32);
+        }
+        if let Some((mods, vk)) = parse_hotkey(combo) {
+            if unsafe { RegisterHotKey(Some(hwnd), id as i32, mods, vk) }.is_err() {
+                failed.push(combo.clone());
+            }
+        }
+    }
+    failed
+}
+
+fn warn_hotkeys(failed: &[String]) {
+    if failed.is_empty() {
+        return;
+    }
+    let prtsc = failed.iter().any(|f| f.eq_ignore_ascii_case("printscreen"));
+    let mut msg = format!("These shortcuts are already used by another app:\n\n    {}\n\n", failed.join("\n    "));
+    if prtsc {
+        msg.push_str(
+            "Windows uses the Print Screen key for its own Snipping Tool by default. To use it for Snip, turn off \
+             \"Use the Print screen key to open screen capture\" in Settings > Accessibility > Keyboard, then choose \
+             Reload settings from Snip's tray menu.\n\nOpen that Settings page now?",
+        );
+    } else {
+        msg.push_str("You can change them with Edit settings in Snip's tray menu.");
+    }
+    let flags = if prtsc { MB_YESNO | MB_ICONINFORMATION } else { MB_OK | MB_ICONINFORMATION };
+    let r = unsafe { MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), flags | MB_SETFOREGROUND) };
+    if prtsc && r == IDYES {
+        util::shell_open("ms-settings:easeofaccess-keyboard");
+    }
+}
+
+fn startup_enabled() -> bool {
+    util::reg_get_string(RUN_KEY, "Snip").is_some()
+}
+
+fn toggle_startup() {
+    if startup_enabled() {
+        util::reg_delete_value(RUN_KEY, "Snip");
+    } else {
+        util::reg_set_string(RUN_KEY, "Snip", &format!("\"{}\"", util::exe_path().display()));
+    }
+}
+
+// ---- Capture flows ---------------------------------------------------------------------------
+
+pub fn start_capture() {
+    overlay::start(Purpose::Capture, Mode::Region);
+}
+
+fn capture_screen_now() {
+    let c = util::cursor_pos();
+    let m = capture::monitor_at(&capture::monitors(), c.x, c.y);
+    let image = capture::grab(m.rect);
+    on_selection(Purpose::Capture, Selection { image, rect: m.rect });
+}
+
+/// Called by the overlay when an area has been chosen.
+pub fn on_selection(purpose: Purpose, sel: Selection) {
+    match purpose {
+        Purpose::Capture => finish_capture(sel.image, Some(sel.rect)),
+        Purpose::Text => {
+            toast::show("Reading text…", "", Badge::Info, None);
+            ocr::recognize_async(sel.image, post_ocr_result);
+        }
+        Purpose::Scroll => {
+            scroll::start(sel.rect, move |img| {
+                let ptr = Box::into_raw(Box::new((img, sel.rect)));
+                unsafe {
+                    let _ = PostMessageW(Some(app_hwnd()), WM_SCROLL_DONE, WPARAM(0), LPARAM(ptr as isize));
+                }
+            });
+        }
+        Purpose::Color => {}
+    }
+}
+
+fn finish_capture(img: Image, rect: Option<Rect>) {
+    let s = settings::get();
+    save::add_to_history(img.clone());
+    let copy = s.copy_on_capture || s.after_capture == AfterCapture::Clipboard;
+    if copy {
+        clipboard::set_image(app_hwnd(), &img);
+    }
+    match s.after_capture {
+        AfterCapture::Clipboard => toast::show("Copied to clipboard", "", Badge::Check, None),
+        AfterCapture::Editor => editor::open(img, rect),
+    }
+}
+
+pub fn on_color(c: u32) {
+    let hex = format!("#{c:06X}");
+    clipboard::set_text(app_hwnd(), &hex);
+    let rgb = format!("rgb({}, {}, {})", (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    toast::show(&format!("{hex} copied"), &rgb, Badge::Color(c), None);
+}
+
+/// Called from the OCR thread; hands the text to the UI thread.
+pub fn post_ocr_result(text: Option<String>) {
+    let ptr = Box::into_raw(Box::new(text));
+    unsafe {
+        let _ = PostMessageW(Some(app_hwnd()), WM_OCR_DONE, WPARAM(0), LPARAM(ptr as isize));
+    }
+}
+
+fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
+    match cmd {
+        CMD_REGION => overlay::start(Purpose::Capture, Mode::Region),
+        CMD_SCREEN => capture_screen_now(),
+        CMD_WINDOW => overlay::start(Purpose::Capture, Mode::Window),
+        CMD_TEXT => overlay::start(Purpose::Text, Mode::Region),
+        CMD_COLOR => overlay::start(Purpose::Color, Mode::Region),
+        CMD_SCROLL => overlay::start(Purpose::Scroll, Mode::Region),
+        CMD_DELAY3 | CMD_DELAY5 | CMD_DELAY10 => {
+            let secs = match cmd {
+                CMD_DELAY3 => 3,
+                CMD_DELAY5 => 5,
+                _ => 10,
+            };
+            toast::show(&format!("Capturing in {secs} seconds"), "", Badge::Info, None);
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_DELAY, secs * 1000, None);
+            }
+        }
+        CMD_OPEN_FOLDER => {
+            let dir = settings::get().save_dir;
+            let _ = std::fs::create_dir_all(&dir);
+            util::shell_open(&dir.to_string_lossy());
+        }
+        CMD_OPEN_HISTORY => {
+            let dir = settings::history_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            util::shell_open(&dir.to_string_lossy());
+        }
+        CMD_OPEN_IMAGE => open_image_dialog(hwnd),
+        CMD_SETTINGS => {
+            settings::load(); // writes the file with defaults if it is missing
+            let p = settings::path();
+            unsafe {
+                ShellExecuteNotepad(&p);
+            }
+        }
+        CMD_RELOAD => {
+            settings::load();
+            theme::invalidate();
+            let failed = register_hotkeys(hwnd);
+            toast::show("Settings reloaded", "", Badge::Check, None);
+            warn_hotkeys(&failed);
+        }
+        CMD_STARTUP => toggle_startup(),
+        CMD_EXIT => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        c if c >= CMD_RECENT && c < CMD_RECENT + 20 => {
+            if let Some(p) = app.recent.get(c - CMD_RECENT) {
+                if let Some(img) = save::load(p) {
+                    editor::open(img, None);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe fn ShellExecuteNotepad(p: &std::path::Path) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    unsafe {
+        ShellExecuteW(None, &util::hstr("open"), &util::hstr("notepad.exe"), &util::hstr(&format!("\"{}\"", p.display())), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn open_image_dialog(hwnd: HWND) {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
+        let name = util::wide("Images");
+        let spec = util::wide("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp");
+        let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
+        if dlg.Show(Some(hwnd)).is_err() {
+            return;
+        }
+        let Ok(item) = dlg.GetResult() else { return };
+        let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) else { return };
+        let path = std::path::PathBuf::from(p.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(p.0 as *const _));
+        if let Some(img) = save::load(&path) {
+            editor::open(img, None);
+        }
+    }
+}
+
+fn tray_menu(hwnd: HWND, app: &mut App) {
+    let s = settings::get();
+    let label = |text: &str, key: &str| if key.trim().is_empty() { text.to_string() } else { format!("{text}\t{key}") };
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let add = |menu: HMENU, id: usize, text: &str| {
+            let _ = AppendMenuW(menu, MF_STRING, id, &util::hstr(text));
+        };
+        add(m, CMD_REGION, &label("Capture area", &s.hk_region));
+        add(m, CMD_WINDOW, &label("Capture window", &s.hk_window));
+        add(m, CMD_SCREEN, &label("Capture full screen", &s.hk_screen));
+        add(m, CMD_SCROLL, &label("Scrolling capture", &s.hk_scroll));
+        if let Ok(delay) = CreatePopupMenu() {
+            add(delay, CMD_DELAY3, "In 3 seconds");
+            add(delay, CMD_DELAY5, "In 5 seconds");
+            add(delay, CMD_DELAY10, "In 10 seconds");
+            let _ = AppendMenuW(m, MF_POPUP, delay.0 as usize, &util::hstr("Delayed capture"));
+        }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(m, CMD_TEXT, &label("Copy text from screen", &s.hk_ocr));
+        add(m, CMD_COLOR, &label("Pick a colour", &s.hk_color));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        app.recent = save::history().into_iter().take(12).collect();
+        if let Ok(recent) = CreatePopupMenu() {
+            if app.recent.is_empty() {
+                let _ = AppendMenuW(recent, MF_STRING | MF_GRAYED, 0, &util::hstr("No captures yet"));
+            }
+            for (i, p) in app.recent.iter().enumerate() {
+                let name = p.file_stem().map(|n| n.to_string_lossy().replace("Screenshot ", "")).unwrap_or_default();
+                add(recent, CMD_RECENT + i, &name);
+            }
+            let _ = AppendMenuW(recent, MF_SEPARATOR, 0, None);
+            add(recent, CMD_OPEN_HISTORY, "Open history folder");
+            let _ = AppendMenuW(m, MF_POPUP, recent.0 as usize, &util::hstr("Recent captures"));
+        }
+        add(m, CMD_OPEN_IMAGE, "Open image…");
+        add(m, CMD_OPEN_FOLDER, "Open screenshots folder");
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(m, CMD_SETTINGS, "Edit settings");
+        add(m, CMD_RELOAD, "Reload settings");
+        let flags = if startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(m, flags, CMD_STARTUP, &util::hstr("Start with Windows"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(m, CMD_EXIT, "Exit");
+        let c = util::cursor_pos();
+        // Required so the menu closes when clicking elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, c.x, c.y, None, hwnd, None);
+        let _ = DestroyMenu(m);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        if cmd.0 != 0 {
+            run_command(hwnd, cmd.0 as usize, app);
+        }
+    }
+}
+
+impl Handler for App {
+    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        unsafe {
+            match msg {
+                WM_HOTKEY => {
+                    run_command(hwnd, wp.0, self);
+                    Some(LRESULT(0))
+                }
+                WM_REMOTE => {
+                    run_command(hwnd, wp.0, self);
+                    Some(LRESULT(0))
+                }
+                WM_TRAY => {
+                    match lp.0 as u32 {
+                        WM_LBUTTONUP => start_capture(),
+                        WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd, self),
+                        _ => {}
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_TIMER if wp.0 == TIMER_DELAY => {
+                    let _ = KillTimer(Some(hwnd), TIMER_DELAY);
+                    start_capture();
+                    Some(LRESULT(0))
+                }
+                WM_OCR_DONE => {
+                    let text = *Box::from_raw(lp.0 as *mut Option<String>);
+                    match text {
+                        Some(t) if !t.trim().is_empty() => {
+                            clipboard::set_text(hwnd, &t);
+                            let lines = t.lines().count();
+                            let first: String = t.lines().next().unwrap_or("").chars().take(48).collect();
+                            toast::show(&format!("Text copied ({} line{})", lines, if lines == 1 { "" } else { "s" }), &first, Badge::Check, None);
+                        }
+                        Some(_) => toast::show("No text found", "", Badge::Info, None),
+                        None => toast::show("Couldn't read text", "Windows OCR isn't available for your language", Badge::Info, None),
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_SCROLL_DONE => {
+                    let (img, rect) = *Box::from_raw(lp.0 as *mut (Option<Image>, Rect));
+                    if let Some(img) = img {
+                        finish_capture(img, Some(rect));
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                    theme::invalidate();
+                    None
+                }
+                WM_DESTROY => {
+                    remove_tray(hwnd);
+                    PostQuitMessage(0);
+                    Some(LRESULT(0))
+                }
+                m if m == self.taskbar_created && m != 0 => {
+                    add_tray(hwnd);
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Command-line switches so another launcher (or a second copy of the exe) can trigger actions.
+fn arg_command() -> Option<usize> {
+    let arg = std::env::args().nth(1)?.to_ascii_lowercase();
+    Some(match arg.trim_start_matches(['-', '/']) {
+        "capture" | "region" => CMD_REGION,
+        "screen" => CMD_SCREEN,
+        "window" => CMD_WINDOW,
+        "text" | "ocr" => CMD_TEXT,
+        "color" | "colour" => CMD_COLOR,
+        "scroll" => CMD_SCROLL,
+        "settings" => CMD_SETTINGS,
+        "exit" | "quit" => CMD_EXIT,
+        _ => return None,
+    })
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        // One copy only; a second launch forwards its command (if any) to the running copy.
+        let _mutex = CreateMutexW(None, false, &util::hstr("Local\\SnipScreenshotTool.SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(other) = FindWindowW(&util::hstr(APP_CLASS), PCWSTR::null()) {
+                let cmd = arg_command().unwrap_or(CMD_REGION);
+                let _ = PostMessageW(Some(other), WM_REMOTE, WPARAM(cmd), LPARAM(0));
+            }
+            return;
+        }
+
+        if gfx::init().is_err() {
+            MessageBoxW(None, &util::hstr("Direct2D could not be started."), &util::hstr("Snip"), MB_ICONERROR);
+            return;
+        }
+        settings::load();
+
+        let app = App { taskbar_created: RegisterWindowMessageW(&util::hstr("TaskbarCreated")), recent: vec![] };
+        let hwnd = win::create(APP_CLASS, WS_EX_TOOLWINDOW, WS_POPUP, "Snip", 0, 0, 0, 0, None, app);
+        APP_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        add_tray(hwnd);
+        let failed = register_hotkeys(hwnd);
+        warn_hotkeys(&failed);
+        if let Some(cmd) = arg_command() {
+            let _ = PostMessageW(Some(hwnd), WM_REMOTE, WPARAM(cmd), LPARAM(0));
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

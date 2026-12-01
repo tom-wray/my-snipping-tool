@@ -1,0 +1,759 @@
+//! The full-screen selection overlay.
+//!
+//! The screen is frozen the moment the hotkey is pressed and shown in one window that covers
+//! every monitor. You then drag an area, click a window, click a monitor or draw a freeform
+//! shape. A magnifier shows the exact pixel and colour under the cursor.
+
+use std::cell::Cell;
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::capture::{self, Monitor, WinInfo};
+use crate::gfx::{self, rf, Align, Painter};
+use crate::icons::{self, Icon};
+use crate::image::Image;
+use crate::theme::{self, rgba};
+use crate::util::{self, Rect};
+use crate::win::{self, Handler};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    /// A normal screenshot (opens the editor or copies).
+    Capture,
+    /// Copy the text inside the selection.
+    Text,
+    /// Copy the colour of one pixel.
+    Color,
+    /// Pick the area for a scrolling capture.
+    Scroll,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Region,
+    Freeform,
+    Window,
+    Screen,
+}
+
+pub struct Selection {
+    pub image: Image,
+    /// Where it was on the virtual desktop.
+    pub rect: Rect,
+}
+
+thread_local! {
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn is_active() -> bool {
+    ACTIVE.with(|a| a.get())
+}
+
+struct Tile {
+    rect: Rect,
+    bmp: ID2D1Bitmap,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Mode(Mode),
+    AllScreens,
+    Close,
+}
+
+struct Overlay {
+    purpose: Purpose,
+    mode: Mode,
+    shot: Image,
+    origin: (i32, i32),
+    mons: Vec<Monitor>,
+    wins: Vec<WinInfo>,
+    home: Monitor,
+    rt: Option<ID2D1HwndRenderTarget>,
+    tiles: Vec<Tile>,
+    mouse: (i32, i32),
+    down: Option<(i32, i32)>,
+    sel: Option<Rect>,
+    lasso: Vec<(f32, f32)>,
+    hover_win: Option<Rect>,
+    hover_btn: Option<usize>,
+    magnifier: bool,
+    done: bool,
+}
+
+const TILE: i32 = 4096;
+
+impl Overlay {
+    fn scale(&self) -> f32 {
+        self.home.scale()
+    }
+
+    fn to_client(&self, r: Rect) -> Rect {
+        r.offset(-self.origin.0, -self.origin.1)
+    }
+
+    fn buttons(&self) -> Vec<Btn> {
+        match self.purpose {
+            Purpose::Capture => vec![
+                Btn::Mode(Mode::Region),
+                Btn::Mode(Mode::Freeform),
+                Btn::Mode(Mode::Window),
+                Btn::Mode(Mode::Screen),
+                Btn::AllScreens,
+                Btn::Close,
+            ],
+            Purpose::Text => vec![Btn::Mode(Mode::Region), Btn::Mode(Mode::Window), Btn::Mode(Mode::Screen), Btn::Close],
+            Purpose::Color | Purpose::Scroll => vec![],
+        }
+    }
+
+    /// Toolbar button rectangles in client coordinates.
+    fn button_rects(&self) -> Vec<(Btn, D2D_RECT_F)> {
+        let btns = self.buttons();
+        if btns.is_empty() {
+            return vec![];
+        }
+        let s = self.scale();
+        let size = 40.0 * s;
+        let pad = 4.0 * s;
+        let gap = 9.0 * s; // divider before Close
+        let total = btns.len() as f32 * size + pad * 2.0 + gap;
+        let m = self.to_client(self.home.rect);
+        let mut x = m.x as f32 + (m.w as f32 - total) / 2.0 + pad;
+        let y = m.y as f32 + 16.0 * s + pad;
+        let mut out = vec![];
+        for b in btns {
+            if b == Btn::Close {
+                x += gap;
+            }
+            out.push((b, rf(x, y, size, size)));
+            x += size;
+        }
+        out
+    }
+
+    fn toolbar_rect(&self) -> Option<D2D_RECT_F> {
+        let r = self.button_rects();
+        let s = self.scale();
+        let first = r.first()?.1;
+        let last = r.last()?.1;
+        Some(D2D_RECT_F { left: first.left - 4.0 * s, top: first.top - 4.0 * s, right: last.right + 4.0 * s, bottom: last.bottom + 4.0 * s })
+    }
+
+    fn window_at(&self, x: i32, y: i32) -> Option<Rect> {
+        let vx = x + self.origin.0;
+        let vy = y + self.origin.1;
+        self.wins.iter().find(|w| w.rect.contains(vx, vy)).map(|w| self.to_client(w.rect))
+    }
+
+    fn monitor_at_client(&self, x: i32, y: i32) -> Rect {
+        let m = capture::monitor_at(&self.mons, x + self.origin.0, y + self.origin.1);
+        self.to_client(m.rect)
+    }
+
+    fn update_hover(&mut self) {
+        let (x, y) = self.mouse;
+        self.hover_btn = self.button_rects().iter().position(|(_, r)| gfx::rect_contains(r, x as f32, y as f32));
+        self.hover_win = None;
+        if self.hover_btn.is_some() || self.down.is_some() {
+            return;
+        }
+        match self.mode {
+            Mode::Region | Mode::Window if self.purpose != Purpose::Color => {
+                self.hover_win = self.window_at(x, y);
+                if self.hover_win.is_none() && self.mode == Mode::Window {
+                    self.hover_win = Some(self.monitor_at_client(x, y));
+                }
+            }
+            Mode::Screen => self.hover_win = Some(self.monitor_at_client(x, y)),
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, hwnd: HWND, r: Rect, lasso: Option<Vec<(f32, f32)>>) {
+        let r = r.intersect(&self.shot.bounds());
+        if r.w < 2 || r.h < 2 {
+            return;
+        }
+        let mut image = self.shot.crop(r);
+        if let Some(poly) = lasso {
+            let local: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - r.x as f32, y - r.y as f32)).collect();
+            image.mask_polygon(&local);
+        }
+        let sel = Selection { image, rect: r.offset(self.origin.0, self.origin.1) };
+        self.close(hwnd);
+        crate::on_selection(self.purpose, sel);
+    }
+
+    fn close(&mut self, hwnd: HWND) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    fn pick_color(&mut self, hwnd: HWND) {
+        let (x, y) = self.mouse;
+        if let Some(c) = self.shot.rgb_at(x, y) {
+            self.close(hwnd);
+            crate::on_color(c);
+        }
+    }
+
+    fn press_button(&mut self, hwnd: HWND, b: Btn) {
+        match b {
+            Btn::Mode(m) => {
+                self.mode = m;
+                self.update_hover();
+                win::invalidate(hwnd);
+            }
+            Btn::AllScreens => {
+                let r = self.shot.bounds();
+                self.finish(hwnd, r, None);
+            }
+            Btn::Close => self.close(hwnd),
+        }
+    }
+
+    fn ensure_target(&mut self, hwnd: HWND) {
+        if self.rt.is_some() {
+            return;
+        }
+        let Ok(rt) = gfx::hwnd_target(hwnd, self.shot.w as u32, self.shot.h as u32) else { return };
+        // Upload the frozen screen in tiles so very large desktops stay under the GPU's
+        // maximum texture size.
+        let mut tiles = vec![];
+        let mut ty = 0;
+        while ty < self.shot.h {
+            let mut tx = 0;
+            let th = TILE.min(self.shot.h - ty);
+            while tx < self.shot.w {
+                let tw = TILE.min(self.shot.w - tx);
+                let off = ((ty * self.shot.w + tx) * 4) as usize;
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                if let Ok(bmp) = unsafe {
+                    rt.CreateBitmap(
+                        D2D_SIZE_U { width: tw as u32, height: th as u32 },
+                        Some(self.shot.px[off..].as_ptr() as *const _),
+                        self.shot.stride() as u32,
+                        &props,
+                    )
+                } {
+                    tiles.push(Tile { rect: Rect::new(tx, ty, tw, th), bmp });
+                }
+                tx += TILE;
+            }
+            ty += TILE;
+        }
+        self.tiles = tiles;
+        self.rt = Some(rt);
+    }
+
+    fn draw_shot(&self, rt: &ID2D1RenderTarget, opacity: f32) {
+        for t in &self.tiles {
+            let d = rf(t.rect.x as f32, t.rect.y as f32, t.rect.w as f32, t.rect.h as f32);
+            unsafe { rt.DrawBitmap(&t.bmp, Some(&d), opacity, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None) };
+        }
+    }
+
+    fn paint(&mut self, hwnd: HWND) {
+        self.ensure_target(hwnd);
+        let Some(rt) = self.rt.clone() else { return };
+        let Ok(p) = Painter::new(&rt) else { return };
+        let t = theme::current();
+        let s = self.scale();
+        let (mx, my) = self.mouse;
+        unsafe {
+            rt.BeginDraw();
+            self.draw_shot(&p.rt, 1.0);
+            let full = rf(0.0, 0.0, self.shot.w as f32, self.shot.h as f32);
+            let dim = rgba(0x000000, if self.purpose == Purpose::Color { 0.0 } else { 0.42 });
+            p.fill(full, dim);
+
+            // The bright (selected or hovered) part.
+            let mut bright: Option<Rect> = None;
+            if let Some(sel) = self.sel {
+                bright = Some(sel);
+            } else if self.lasso.len() > 2 {
+                if let Some(g) = gfx::path(&self.lasso, true, true) {
+                    let params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: D2D_RECT_F { left: -1e7, top: -1e7, right: 1e7, bottom: 1e7 },
+                        geometricMask: ManuallyDrop::new(Some(g.clone().into())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: gfx::identity(),
+                        opacity: 1.0,
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    p.rt.PushLayer(&params, None);
+                    self.draw_shot(&p.rt, 1.0);
+                    p.rt.PopLayer();
+                    let _ = ManuallyDrop::into_inner(params.geometricMask);
+                    p.geom_stroke(&g, t.accent, 2.0 * s, Some(&gfx::round_style()));
+                }
+            } else if let Some(w) = self.hover_win {
+                bright = Some(w);
+            }
+            if let Some(b) = bright {
+                let r = rf(b.x as f32, b.y as f32, b.w as f32, b.h as f32);
+                p.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.draw_shot(&p.rt, 1.0);
+                p.rt.PopAxisAlignedClip();
+                let bw = if self.sel.is_some() { 1.5 * s } else { 2.0 * s };
+                p.stroke(gfx::inset(r, -bw / 2.0), t.accent, bw);
+                if self.sel.is_some() {
+                    self.draw_handles(&p, r, &t);
+                }
+                // Size label.
+                let label = format!("{} × {}", b.w, b.h);
+                let (tw, _) = gfx::measure(&label, 12.0 * s, 600);
+                let lw = tw + 16.0 * s;
+                let lh = 24.0 * s;
+                let mut lx = r.left;
+                let mut ly = r.bottom + 8.0 * s;
+                if ly + lh > self.shot.h as f32 - 4.0 {
+                    ly = (r.top - lh - 8.0 * s).max(r.top + 8.0 * s);
+                }
+                lx = lx.max(4.0).min(self.shot.w as f32 - lw - 4.0);
+                p.round(rf(lx, ly, lw, lh), 6.0 * s, rgba(0x1F1F1F, 0.92));
+                p.text(&label, rf(lx, ly, lw, lh), 12.0 * s, 600, theme::rgb(0xFFFFFF), Align::Center);
+            }
+
+            // Crosshair guides on the monitor under the cursor while choosing an area.
+            if self.down.is_none() && matches!(self.mode, Mode::Region | Mode::Freeform) && self.hover_btn.is_none() && self.purpose != Purpose::Color {
+                let m = self.monitor_at_client(mx, my);
+                let c = rgba(0xFFFFFF, 0.35);
+                p.line(m.x as f32, my as f32 + 0.5, m.right() as f32, my as f32 + 0.5, c, 1.0);
+                p.line(mx as f32 + 0.5, m.y as f32, mx as f32 + 0.5, m.bottom() as f32, c, 1.0);
+            }
+
+            self.draw_toolbar(&p, &t);
+            if (self.magnifier || self.purpose == Purpose::Color) && self.hover_btn.is_none() {
+                self.draw_magnifier(&p, &t);
+            }
+            self.draw_hint(&p, &t);
+            if rt.EndDraw(None, None).is_err() {
+                self.rt = None;
+            }
+        }
+    }
+
+    fn draw_handles(&self, p: &Painter, r: D2D_RECT_F, t: &theme::Theme) {
+        let s = self.scale();
+        let rad = 4.0 * s;
+        let cx = (r.left + r.right) / 2.0;
+        let cy = (r.top + r.bottom) / 2.0;
+        for (x, y) in [(r.left, r.top), (cx, r.top), (r.right, r.top), (r.left, cy), (r.right, cy), (r.left, r.bottom), (cx, r.bottom), (r.right, r.bottom)] {
+            p.ellipse(x, y, rad, rad, theme::rgb(0xFFFFFF));
+            p.ellipse_stroke(x, y, rad, rad, t.accent, 1.5 * s);
+        }
+    }
+
+    fn draw_toolbar(&self, p: &Painter, t: &theme::Theme) {
+        let Some(bar) = self.toolbar_rect() else { return };
+        let s = self.scale();
+        p.panel(bar, 8.0 * s, t.surface, t.surface_border, 10.0 * s);
+        for (i, (b, r)) in self.button_rects().into_iter().enumerate() {
+            let active = matches!(b, Btn::Mode(m) if m == self.mode);
+            let inner = gfx::inset(r, 2.0 * s);
+            if active {
+                p.round(inner, 4.0 * s, t.selected);
+            } else if self.hover_btn == Some(i) {
+                p.round(inner, 4.0 * s, t.hover);
+            }
+            if b == Btn::Close {
+                let x = r.left - 4.5 * s;
+                p.line(x, r.top + 8.0 * s, x, r.bottom - 8.0 * s, t.divider, 1.0);
+            }
+            let icon = match b {
+                Btn::Mode(Mode::Region) => Icon::Rect,
+                Btn::Mode(Mode::Freeform) => Icon::Freeform,
+                Btn::Mode(Mode::Window) => Icon::Window,
+                Btn::Mode(Mode::Screen) => Icon::Screen,
+                Btn::AllScreens => Icon::AllScreens,
+                Btn::Close => Icon::Close,
+            };
+            let col = if active { t.accent } else { t.text };
+            icons::draw(p, icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 16.0 * s, col);
+            if active {
+                let w = 16.0 * s;
+                let cx = (r.left + r.right) / 2.0;
+                p.round(rf(cx - w / 2.0, r.bottom - 5.0 * s, w, 3.0 * s), 1.5 * s, t.accent);
+            }
+        }
+        // Tooltip for the hovered button.
+        if let Some(i) = self.hover_btn {
+            let (b, r) = self.button_rects()[i];
+            let tip = match b {
+                Btn::Mode(Mode::Region) => "Rectangle  (R)",
+                Btn::Mode(Mode::Freeform) => "Freeform  (F)",
+                Btn::Mode(Mode::Window) => "Window  (W)",
+                Btn::Mode(Mode::Screen) => "Full screen  (S)",
+                Btn::AllScreens => "All screens  (A)",
+                Btn::Close => "Close  (Esc)",
+            };
+            let (tw, _) = gfx::measure(tip, 12.0 * s, 400);
+            let w = tw + 18.0 * s;
+            let h = 28.0 * s;
+            let x = (r.left + r.right) / 2.0 - w / 2.0;
+            let y = bar.bottom + 8.0 * s;
+            p.panel(rf(x, y, w, h), 6.0 * s, t.surface, t.surface_border, 6.0 * s);
+            p.text(tip, rf(x, y, w, h), 12.0 * s, 400, t.text, Align::Center);
+        }
+    }
+
+    fn draw_hint(&self, p: &Painter, t: &theme::Theme) {
+        if self.down.is_some() || self.hover_btn.is_some() {
+            return;
+        }
+        let s = self.scale();
+        let hint = match (self.purpose, self.mode) {
+            (Purpose::Color, _) => "Click to copy a colour  ·  C copies  ·  arrow keys nudge  ·  Esc cancels",
+            (Purpose::Scroll, _) => "Select the area to scroll  ·  Esc cancels",
+            (Purpose::Text, _) => "Select the text to copy  ·  Esc cancels",
+            (_, Mode::Region) => "Drag to select  ·  click a window  ·  Esc cancels",
+            (_, Mode::Freeform) => "Draw around what you want  ·  Esc cancels",
+            (_, Mode::Window) => "Click a window  ·  Esc cancels",
+            (_, Mode::Screen) => "Click a screen  ·  Esc cancels",
+        };
+        let (tw, _) = gfx::measure(hint, 12.0 * s, 400);
+        let w = tw + 24.0 * s;
+        let h = 30.0 * s;
+        let m = self.to_client(self.home.rect);
+        let y = match self.toolbar_rect() {
+            Some(b) => b.bottom + 10.0 * s,
+            None => m.y as f32 + 24.0 * s,
+        };
+        let x = m.x as f32 + (m.w as f32 - w) / 2.0;
+        p.round(rf(x, y, w, h), h / 2.0, rgba(0x1F1F1F, 0.85));
+        p.text(hint, rf(x, y, w, h), 12.0 * s, 400, theme::rgba(0xFFFFFF, 0.9), Align::Center);
+        let _ = t;
+    }
+
+    fn draw_magnifier(&self, p: &Painter, t: &theme::Theme) {
+        let s = self.scale();
+        let (mx, my) = self.mouse;
+        let n = 15; // pixels across
+        let cell = (8.0 * s).round();
+        let size = n as f32 * cell;
+        let info_h = 28.0 * s;
+        let m = self.monitor_at_client(mx, my);
+        let mut x = mx as f32 + 24.0 * s;
+        let mut y = my as f32 + 24.0 * s;
+        if x + size > m.right() as f32 - 4.0 {
+            x = mx as f32 - 24.0 * s - size;
+        }
+        if y + size + info_h + 6.0 * s > m.bottom() as f32 - 4.0 {
+            y = my as f32 - 24.0 * s - size - info_h - 6.0 * s;
+        }
+        let box_r = rf(x, y, size, size);
+        let patch = self.shot.crop(Rect::new(mx - n / 2, my - n / 2, n, n));
+        // Pad the patch when it is cut off at a screen edge so the centre stays the cursor.
+        let mut full = Image::new(n, n);
+        let ox = (mx - n / 2).min(0).abs();
+        let oy = (my - n / 2).min(0).abs();
+        for yy in 0..patch.h {
+            for xx in 0..patch.w {
+                let si = ((yy * patch.w + xx) * 4) as usize;
+                let di = (((yy + oy) * n + xx + ox) * 4) as usize;
+                if di + 4 <= full.px.len() {
+                    full.px[di..di + 4].copy_from_slice(&patch.px[si..si + 4]);
+                }
+            }
+        }
+        unsafe {
+            p.panel(gfx::inset(box_r, -1.0), 8.0 * s, theme::rgb(0x000000), t.surface_border, 8.0 * s);
+            let geo = gfx::d2d().CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: box_r, radiusX: 8.0 * s, radiusY: 8.0 * s });
+            if let (Ok(bmp), Ok(geo)) = (gfx::bitmap(&p.rt, &full), geo) {
+                let params = D2D1_LAYER_PARAMETERS {
+                    contentBounds: box_r,
+                    geometricMask: ManuallyDrop::new(Some(geo.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: gfx::identity(),
+                    opacity: 1.0,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                p.rt.PushLayer(&params, None);
+                p.rt.DrawBitmap(&bmp, Some(&box_r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                let grid = rgba(0x000000, 0.12);
+                for i in 1..n {
+                    let o = i as f32 * cell;
+                    p.line(x + o, y, x + o, y + size, grid, 1.0);
+                    p.line(x, y + o, x + size, y + o, grid, 1.0);
+                }
+                p.rt.PopLayer();
+                let _ = ManuallyDrop::into_inner(params.geometricMask);
+            }
+            let c0 = (n / 2) as f32 * cell;
+            p.stroke(rf(x + c0 - 1.0, y + c0 - 1.0, cell + 2.0, cell + 2.0), theme::rgb(0x000000), 1.0);
+            p.stroke(rf(x + c0, y + c0, cell, cell), theme::rgb(0xFFFFFF), 1.0);
+            p.round_stroke(box_r, 8.0 * s, rgba(0xFFFFFF, 0.25), 1.0);
+        }
+        // Coordinates and colour.
+        let rgb = self.shot.rgb_at(mx, my).unwrap_or(0);
+        let info = format!("{}, {}   #{:06X}", mx + self.origin.0, my + self.origin.1, rgb);
+        let ir = rf(x, y + size + 6.0 * s, size, info_h);
+        p.round(ir, 6.0 * s, rgba(0x1F1F1F, 0.92));
+        let sw = 12.0 * s;
+        p.round(rf(ir.left + 8.0 * s, ir.top + (info_h - sw) / 2.0, sw, sw), 3.0 * s, theme::rgb(rgb));
+        p.round_stroke(rf(ir.left + 8.0 * s, ir.top + (info_h - sw) / 2.0, sw, sw), 3.0 * s, rgba(0xFFFFFF, 0.4), 1.0);
+        p.text(&info, rf(ir.left + 24.0 * s, ir.top, size - 28.0 * s, info_h), 11.5 * s, 500, theme::rgb(0xFFFFFF), Align::Center);
+    }
+}
+
+impl Handler for Overlay {
+    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        unsafe {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    BeginPaint(hwnd, &mut ps);
+                    self.paint(hwnd);
+                    let _ = EndPaint(hwnd, &ps);
+                    Some(LRESULT(0))
+                }
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_SETCURSOR => {
+                    win::set_cursor(if self.hover_btn.is_some() { IDC_ARROW } else { IDC_CROSS });
+                    Some(LRESULT(1))
+                }
+                WM_MOUSEMOVE => {
+                    self.mouse = util::lparam_point(lp);
+                    if let Some((x0, y0)) = self.down {
+                        let (x, y) = self.mouse;
+                        match self.mode {
+                            Mode::Region => {
+                                if self.sel.is_some() || (x - x0).abs() > 3 || (y - y0).abs() > 3 {
+                                    self.sel = Some(Rect::from_points(x0, y0, x + 1, y + 1).intersect(&self.shot.bounds()));
+                                    self.hover_win = None;
+                                }
+                            }
+                            Mode::Freeform => {
+                                let last = self.lasso.last().copied().unwrap_or((x0 as f32, y0 as f32));
+                                if (last.0 - x as f32).abs() + (last.1 - y as f32).abs() >= 2.0 {
+                                    self.lasso.push((x as f32, y as f32));
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.update_hover();
+                    }
+                    win::invalidate(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_LBUTTONDOWN => {
+                    self.mouse = util::lparam_point(lp);
+                    let rects = self.button_rects();
+                    if let Some(i) = self.hover_btn {
+                        if let Some((b, _)) = rects.get(i) {
+                            self.press_button(hwnd, *b);
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    if self.purpose == Purpose::Color {
+                        self.pick_color(hwnd);
+                        return Some(LRESULT(0));
+                    }
+                    self.down = Some(self.mouse);
+                    if self.mode == Mode::Freeform {
+                        self.lasso = vec![(self.mouse.0 as f32, self.mouse.1 as f32)];
+                    }
+                    SetCapture(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_LBUTTONUP => {
+                    let _ = ReleaseCapture();
+                    if self.down.take().is_none() {
+                        return Some(LRESULT(0));
+                    }
+                    let (x, y) = util::lparam_point(lp);
+                    match self.mode {
+                        Mode::Region => {
+                            if let Some(sel) = self.sel.take() {
+                                self.finish(hwnd, sel, None);
+                            } else if let Some(w) = self.window_at(x, y) {
+                                self.finish(hwnd, w, None);
+                            } else {
+                                let m = self.monitor_at_client(x, y);
+                                self.finish(hwnd, m, None);
+                            }
+                        }
+                        Mode::Window => {
+                            let r = self.window_at(x, y).unwrap_or_else(|| self.monitor_at_client(x, y));
+                            self.finish(hwnd, r, None);
+                        }
+                        Mode::Screen => {
+                            let m = self.monitor_at_client(x, y);
+                            self.finish(hwnd, m, None);
+                        }
+                        Mode::Freeform => {
+                            let pts = std::mem::take(&mut self.lasso);
+                            if pts.len() > 2 {
+                                let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                                for &(px, py) in &pts {
+                                    l = l.min(px);
+                                    t = t.min(py);
+                                    r = r.max(px);
+                                    b = b.max(py);
+                                }
+                                let rect = Rect::from_points(l.floor() as i32, t.floor() as i32, r.ceil() as i32 + 1, b.ceil() as i32 + 1);
+                                self.finish(hwnd, rect, Some(pts));
+                            }
+                        }
+                    }
+                    if !self.done {
+                        win::invalidate(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_RBUTTONUP => {
+                    if self.down.is_some() {
+                        self.down = None;
+                        self.sel = None;
+                        self.lasso.clear();
+                        let _ = ReleaseCapture();
+                        win::invalidate(hwnd);
+                    } else {
+                        self.close(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_KEYDOWN => {
+                    let vk = VIRTUAL_KEY(wp.0 as u16);
+                    let nudge = |dx: i32, dy: i32| {
+                        let c = util::cursor_pos();
+                        let _ = SetCursorPos(c.x + dx, c.y + dy);
+                    };
+                    match vk {
+                        VK_ESCAPE => {
+                            if self.down.is_some() {
+                                self.down = None;
+                                self.sel = None;
+                                self.lasso.clear();
+                                let _ = ReleaseCapture();
+                                win::invalidate(hwnd);
+                            } else {
+                                self.close(hwnd);
+                            }
+                        }
+                        VK_LEFT => nudge(-1, 0),
+                        VK_RIGHT => nudge(1, 0),
+                        VK_UP => nudge(0, -1),
+                        VK_DOWN => nudge(0, 1),
+                        VK_RETURN | VK_SPACE => {
+                            if self.purpose == Purpose::Color {
+                                self.pick_color(hwnd);
+                            } else if let Some(w) = self.hover_win {
+                                self.finish(hwnd, w, None);
+                            }
+                        }
+                        _ => {
+                            if !self.buttons().is_empty() && self.down.is_none() {
+                                let ch = vk.0 as u8 as char;
+                                let new_mode = match ch {
+                                    'R' => Some(Mode::Region),
+                                    'F' if self.purpose == Purpose::Capture => Some(Mode::Freeform),
+                                    'W' => Some(Mode::Window),
+                                    'S' => Some(Mode::Screen),
+                                    _ => None,
+                                };
+                                if let Some(m) = new_mode {
+                                    self.mode = m;
+                                    self.update_hover();
+                                    win::invalidate(hwnd);
+                                } else if ch == 'A' && self.purpose == Purpose::Capture {
+                                    self.press_button(hwnd, Btn::AllScreens);
+                                } else if ch == 'C' {
+                                    self.pick_color(hwnd);
+                                } else if ch == 'M' {
+                                    self.magnifier = !self.magnifier;
+                                    win::invalidate(hwnd);
+                                }
+                            } else if vk.0 as u8 as char == 'C' {
+                                self.pick_color(hwnd);
+                            }
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_ACTIVATEAPP if wp.0 == 0 => {
+                    // Another app took over (e.g. a UAC prompt); give up quietly.
+                    self.close(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_DESTROY => {
+                    ACTIVE.with(|a| a.set(false));
+                    None
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Freezes the screen and opens the overlay.
+pub fn start(purpose: Purpose, mode: Mode) {
+    if is_active() {
+        return;
+    }
+    // Capture first, before anything of ours is on screen.
+    let vs = capture::virtual_screen();
+    let shot = capture::grab(vs);
+    let wins = capture::windows();
+    let mons = capture::monitors();
+    let c = util::cursor_pos();
+    let home = capture::monitor_at(&mons, c.x, c.y);
+    let magnifier = crate::settings::get().magnifier;
+    let ov = Overlay {
+        purpose,
+        mode,
+        shot,
+        origin: (vs.x, vs.y),
+        mons,
+        wins,
+        home,
+        rt: None,
+        tiles: vec![],
+        mouse: (c.x - vs.x, c.y - vs.y),
+        down: None,
+        sel: None,
+        lasso: vec![],
+        hover_win: None,
+        hover_btn: None,
+        magnifier,
+        done: false,
+    };
+    ACTIVE.with(|a| a.set(true));
+    let hwnd = win::create("SnipOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snip", vs.x, vs.y, vs.w, vs.h, None, ov);
+    unsafe {
+        let off: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
+        // Compute the initial hover state before the first paint.
+        let _ = PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM((((c.y - vs.y) as isize & 0xFFFF) << 16) | ((c.x - vs.x) as isize & 0xFFFF)));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        win::force_foreground(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
