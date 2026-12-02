@@ -34,6 +34,8 @@ pub struct Info {
 pub struct Decoder {
     reader: IMFSourceReader,
     pub info: Info,
+    /// Bytes from one row to the next (negative: bottom-up), for buffers without 2D access.
+    stride: i32,
     /// Timestamp (s) of the last frame returned.
     pub pos: f64,
     eof: bool,
@@ -57,6 +59,13 @@ impl Decoder {
             let cur = reader.GetCurrentMediaType(VIDEO)?;
             let size = cur.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let (w, h) = ((size >> 32) as i32, (size & 0xFFFF_FFFF) as i32);
+            // Rows in decoded frames are often padded (e.g. 1002 pixels stored as 1024), and may
+            // be stored bottom-up; the stride says which.
+            let stride = cur
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|v| v as i32)
+                .or_else(|_| MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, w as u32))
+                .unwrap_or(w * 4);
             let fps = cur
                 .GetUINT64(&MF_MT_FRAME_RATE)
                 .map(|r| (r >> 32) as f64 / ((r & 0xFFFF_FFFF).max(1)) as f64)
@@ -68,7 +77,7 @@ impl Decoder {
                 .unwrap_or(0) as f64
                 / 1e7;
             let has_audio = reader.GetNativeMediaType(AUDIO, 0).is_ok();
-            Ok(Decoder { reader, info: Info { w, h, duration: dur, fps: if fps > 0.0 { fps } else { 30.0 }, has_audio }, pos: -1.0, eof: false })
+            Ok(Decoder { reader, stride, info: Info { w, h, duration: dur, fps: if fps > 0.0 { fps } else { 30.0 }, has_audio }, pos: -1.0, eof: false })
         }
     }
 
@@ -109,7 +118,12 @@ impl Decoder {
 
     fn to_image(&self, sample: &IMFSample) -> Option<Image> {
         unsafe {
-            let buf = sample.ConvertToContiguousBuffer().ok()?;
+            // Prefer the frame's own buffer: it knows its row pitch. ConvertToContiguousBuffer can
+            // return a plain buffer that doesn't.
+            let buf = match sample.GetBufferCount() {
+                Ok(1) => sample.GetBufferByIndex(0).ok()?,
+                _ => sample.ConvertToContiguousBuffer().ok()?,
+            };
             let (w, h) = (self.info.w, self.info.h);
             let mut img = Image::new(w, h);
             let row = w as usize * 4;
@@ -126,8 +140,17 @@ impl Decoder {
                 let mut p: *mut u8 = std::ptr::null_mut();
                 let mut len = 0u32;
                 buf.Lock(&mut p, None, Some(&mut len)).ok()?;
-                let n = (len as usize).min(img.px.len());
-                std::ptr::copy_nonoverlapping(p, img.px.as_mut_ptr(), n);
+                let mut pitch = self.stride.unsigned_abs() as usize;
+                if pitch < row || pitch * h as usize > len as usize {
+                    // The stride didn't fit this buffer; work it out from its size.
+                    pitch = (len as usize / h.max(1) as usize).max(row);
+                }
+                if pitch * (h as usize - 1) + row <= len as usize {
+                    for y in 0..h as usize {
+                        let src_row = if self.stride < 0 { h as usize - 1 - y } else { y };
+                        std::ptr::copy_nonoverlapping(p.add(src_row * pitch), img.px.as_mut_ptr().add(y * row), row);
+                    }
+                }
                 let _ = buf.Unlock();
             }
             for px in img.px.chunks_exact_mut(4) {
@@ -259,6 +282,8 @@ impl Mp4Writer {
             input.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             input.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+            // Rows are exactly w*4 bytes and bottom-up (negative stride).
+            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-(w as i32 * 4)) as u32)?;
             writer.SetInputMediaType(video, &input, None)?;
             let audio = if with_audio {
                 let aout = MFCreateMediaType()?;

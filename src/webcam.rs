@@ -86,7 +86,11 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool) -> Result<()
                 break;
             }
             let Some(sample) = sample else { continue };
-            let Ok(buf) = sample.ConvertToContiguousBuffer() else { continue };
+            let buf = match sample.GetBufferCount() {
+                Ok(1) => sample.GetBufferByIndex(0),
+                _ => sample.ConvertToContiguousBuffer(),
+            };
+            let Ok(buf) = buf else { continue };
             let mut img = Image::new(w, h);
             let row = w as usize * 4;
             if let Ok(b2) = buf.cast::<IMF2DBuffer>() {

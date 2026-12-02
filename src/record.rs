@@ -122,6 +122,8 @@ impl Encoder {
             input.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             input.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
+            // Rows are exactly w*4 bytes and bottom-up (negative stride).
+            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-(w as i32 * 4)) as u32)?;
             writer.SetInputMediaType(stream, &input, None)?;
 
             // Audio: 48 kHz stereo 16-bit PCM in, AAC 192 kbit/s out.
