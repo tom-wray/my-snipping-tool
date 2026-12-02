@@ -33,6 +33,7 @@ use crate::util::{self, Rect};
 use crate::win::{self, Handler};
 
 const WM_DONE: u32 = WM_APP + 1;
+const WM_SHOW_PREVIEW: u32 = WM_APP + 2;
 const TICK: usize = 1;
 
 static BAR: AtomicIsize = AtomicIsize::new(0);
@@ -44,6 +45,12 @@ struct Shared {
     sys_on: AtomicBool,
     mic_on: AtomicBool,
     cam_on: AtomicBool,
+    /// Webcam status (0 not started, then webcam::STARTING / LIVE / FAILED) and latest frame,
+    /// for the on-screen preview.
+    cam_state: std::sync::atomic::AtomicU8,
+    cam_frame: std::sync::Mutex<Option<Image>>,
+    /// Current top-left of the recorded area (it moves when following a window).
+    area_pos: std::sync::Mutex<(i32, i32)>,
     /// Whether each audio device could be opened (set by the recording thread).
     sys_ok: AtomicBool,
     mic_ok: AtomicBool,
@@ -375,7 +382,7 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isi
         }
         let vs = capture::virtual_screen();
         let mut cam: Option<crate::webcam::Webcam> = None;
-        let cam_size = ((area.w.min(area.h) as f32 * 0.24) as i32).clamp(96, 320);
+        let cam_size = crate::webcam::bubble_size(area.w, area.h);
         info!("recording {:?} at {} fps using {}", area, fps, if grabber.dupl.is_some() { "Desktop Duplication" } else { "GDI" });
         let mut sys = audio::Source::open(true);
         let mut mic = audio::Source::open(false);
@@ -458,17 +465,9 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isi
                     let ny = wr.top.clamp(vs.y, vs.bottom() - a.h);
                     if ok && (nx != a.x || ny != a.y) {
                         grabber.move_to(nx, ny);
-                        let gap = frame::gap(a);
-                        unsafe {
-                            let _ = SetWindowPos(
-                                HWND(frame_hwnd as *mut _),
-                                None,
-                                nx - gap,
-                                ny - gap,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                            );
+                        frame::move_to(HWND(frame_hwnd as *mut _), nx, ny);
+                        if let Ok(mut p) = shared.area_pos.lock() {
+                            *p = (nx, ny);
                         }
                     }
                 }
@@ -478,6 +477,12 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isi
                 cam = Some(crate::webcam::Webcam::start(cam_size));
             }
             let cam_img = if cam_on { cam.as_ref().and_then(|c| c.latest.lock().ok().and_then(|l| l.clone())) } else { None };
+            if let Some(c) = &cam {
+                shared.cam_state.store(c.state.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            if let Ok(mut f) = shared.cam_frame.lock() {
+                *f = cam_img.clone();
+            }
             enc.write(grabber.grab(cam_img.as_ref()), t, frame_100ns).map_err(|e| format!("Encoding failed: {}", e.message()))?;
             frames += 1;
             pump_audio(recorded.as_secs_f64() - 0.15, &mut sys, &mut mic, &enc)?;
@@ -531,6 +536,10 @@ enum Btn {
 struct Bar {
     shared: Arc<Shared>,
     frame: HWND,
+    /// On-screen webcam preview (not recorded), where the bubble will appear.
+    preview: HWND,
+    area: Rect,
+    cam_failed_shown: bool,
     scale: f32,
     hover: Option<Btn>,
     blink: bool,
@@ -625,6 +634,21 @@ impl Bar {
         }
     }
 
+    fn open_preview(&mut self) {
+        if self.preview.0.is_null() {
+            self.preview = open_preview(self.shared.clone(), self.area, self.scale);
+        }
+    }
+
+    fn close_preview(&mut self) {
+        if !self.preview.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.preview);
+            }
+            self.preview = HWND(std::ptr::null_mut());
+        }
+    }
+
     fn stop(&mut self, hwnd: HWND) {
         if !self.stopping {
             self.stopping = true;
@@ -647,7 +671,20 @@ impl Handler for Bar {
                 }
                 WM_TIMER if wp.0 == TICK => {
                     self.blink = !self.blink;
+                    // The webcam couldn't start: say so once and switch it off.
+                    if self.shared.cam_state.load(Ordering::Relaxed) == crate::webcam::FAILED && self.shared.cam_on.load(Ordering::Relaxed) {
+                        self.shared.cam_on.store(false, Ordering::Relaxed);
+                        self.close_preview();
+                        if !self.cam_failed_shown {
+                            self.cam_failed_shown = true;
+                            toast::show("Couldn't start the webcam", "Check Settings › Privacy & security › Camera, and that no other app is using it", Badge::Info, None);
+                        }
+                    }
                     win::invalidate(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_SHOW_PREVIEW => {
+                    self.open_preview();
                     Some(LRESULT(0))
                 }
                 WM_NCHITTEST => {
@@ -682,6 +719,13 @@ impl Handler for Bar {
                         Some(Btn::Cam) => {
                             let on = !self.shared.cam_on.load(Ordering::Relaxed);
                             self.shared.cam_on.store(on, Ordering::Relaxed);
+                            if on {
+                                self.open_preview();
+                                toast::show("Webcam on", "It appears in the bottom-right corner of the recording", Badge::Check, None);
+                            } else {
+                                self.close_preview();
+                                toast::show("Webcam off", "", Badge::Info, None);
+                            }
                             win::invalidate(hwnd);
                         }
                         Some(b @ (Btn::Sys | Btn::Mic)) => {
@@ -702,6 +746,7 @@ impl Handler for Bar {
                 }
                 WM_DONE => {
                     let r = *Box::from_raw(lp.0 as *mut std::result::Result<PathBuf, String>);
+                    self.close_preview();
                     let _ = DestroyWindow(self.frame);
                     let _ = DestroyWindow(hwnd);
                     match r {
@@ -752,6 +797,9 @@ pub fn start(area: Rect, window: isize) {
         sys_on: AtomicBool::new(sys_on),
         mic_on: AtomicBool::new(mic_on),
         cam_on: AtomicBool::new(settings::get().webcam),
+        cam_state: std::sync::atomic::AtomicU8::new(0),
+        cam_frame: std::sync::Mutex::new(None),
+        area_pos: std::sync::Mutex::new((area.x, area.y)),
         sys_ok: AtomicBool::new(true),
         mic_ok: AtomicBool::new(true),
         elapsed_ms: AtomicU64::new(0),
@@ -767,7 +815,18 @@ pub fn start(area: Rect, window: isize) {
     } else {
         area.bottom() - gap - h
     };
-    let bar = Bar { shared: shared.clone(), frame, scale: s, hover: None, blink: true, stopping: false, rt: None };
+    let bar = Bar {
+        shared: shared.clone(),
+        frame,
+        preview: HWND(std::ptr::null_mut()),
+        area,
+        cam_failed_shown: false,
+        scale: s,
+        hover: None,
+        blink: true,
+        stopping: false,
+        rt: None,
+    };
     let hwnd = win::create("SnipRecordBar", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "Snip recording", x, y, w, h, None, bar);
     theme::style_popup(hwnd, false);
     BAR.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -775,6 +834,11 @@ pub fn start(area: Rect, window: isize) {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), TICK, 500, None);
+    }
+    if shared.cam_on.load(Ordering::Relaxed) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SHOW_PREVIEW, WPARAM(0), LPARAM(0));
+        }
     }
     let fps = settings::get().video_fps;
     let frame_ptr = frame.0 as isize;
@@ -786,4 +850,81 @@ pub fn start(area: Rect, window: isize) {
             let _ = PostMessageW(Some(HWND(bar_ptr as *mut _)), WM_DONE, WPARAM(0), LPARAM(ptr as isize));
         }
     });
+}
+
+
+// ---- Webcam preview -----------------------------------------------------------------------------
+
+/// A round, live view of the webcam shown on screen exactly where the bubble appears in the
+/// recording, so it's obvious the webcam is on. It's excluded from capture (the recording gets
+/// its own copy of the bubble) and clicks pass through to whatever is underneath.
+struct CamPreview {
+    shared: Arc<Shared>,
+    size: i32,
+    margin: i32,
+    area: Rect,
+    rt: Option<ID2D1HwndRenderTarget>,
+}
+
+const PREVIEW_TICK: usize = 1;
+
+impl Handler for CamPreview {
+    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+        unsafe {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    BeginPaint(hwnd, &mut ps);
+                    let d = self.size as f32;
+                    if self.rt.is_none() {
+                        self.rt = gfx::hwnd_target(hwnd, self.size as u32, self.size as u32).ok();
+                    }
+                    if let Some(rt) = self.rt.clone() {
+                        if let Ok(p) = Painter::new(&rt) {
+                            let t = theme::current();
+                            rt.BeginDraw();
+                            rt.Clear(Some(&rgb(0x202020)));
+                            let frame = self.shared.cam_frame.lock().ok().and_then(|f| f.clone());
+                            match frame.and_then(|f| gfx::bitmap(&p.rt, &f).ok()) {
+                                Some(b) => rt.DrawBitmap(&b, Some(&rf(0.0, 0.0, d, d)), 1.0, windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                                None => p.text("Starting webcam…", rf(0.0, 0.0, d, d), 12.0, 600, rgb(0xFFFFFF), Align::Center),
+                            }
+                            p.ellipse_stroke(d / 2.0, d / 2.0, d / 2.0 - 2.0, d / 2.0 - 2.0, t.accent, 3.0);
+                            let _ = rt.EndDraw(None, None);
+                        }
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    Some(LRESULT(0))
+                }
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_NCHITTEST => Some(LRESULT(HTTRANSPARENT as isize)),
+                WM_TIMER if wp.0 == PREVIEW_TICK => {
+                    // Follow the recorded area if it moved with its window.
+                    if let Ok(pos) = self.shared.area_pos.lock() {
+                        let (x, y) = (pos.0 + self.area.w - self.margin - self.size, pos.1 + self.area.h - self.margin - self.size);
+                        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    win::invalidate(hwnd);
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+fn open_preview(shared: Arc<Shared>, area: Rect, scale: f32) -> HWND {
+    let size = crate::webcam::bubble_size(area.w, area.h);
+    let margin = crate::webcam::bubble_margin(scale);
+    let (x, y) = (area.right() - margin - size, area.bottom() - margin - size);
+    let pv = CamPreview { shared, size, margin, area, rt: None };
+    let hwnd = win::create("SnipCamPreview", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "", x, y, size, size, None, pv);
+    unsafe {
+        let rgn = CreateEllipticRgn(0, 0, size + 1, size + 1);
+        let _ = SetWindowRgn(hwnd, Some(rgn), true);
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(Some(hwnd), PREVIEW_TICK, 66, None);
+    }
+    hwnd
 }

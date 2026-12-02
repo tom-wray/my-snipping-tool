@@ -93,10 +93,11 @@ The colour button also sets the size and the style of the current tool: outline,
 
 Choose **Record video** in the overlay dropdown or the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen.
 
+- **Countdown.** A 3-2-1 card appears in the middle of the area before recording starts (turn it off in Settings). Esc or a click on it cancels.
 - **While recording.** A frame marks the area. A small bar shows the time, with buttons for the webcam, system sound, microphone, pause and stop. The frame and bar aren't recorded.
 - **Clicks.** Mouse clicks show as a brief yellow ripple, so viewers can see what you clicked. Turn it off in Settings.
 - **Windows that move.** When you record a window you clicked on, the recording follows it if you drag it somewhere else.
-- **Webcam.** The camera button adds your webcam as a round bubble in the bottom-right corner. It can be on by default in Settings.
+- **Webcam.** The camera button adds your webcam as a round bubble in the bottom-right corner of the recording, and shows a live preview in that same spot so you can see it's on. If the camera can't be opened (for example because camera access is off in Windows privacy settings), Snip says so. It can be on by default in Settings.
 - **Audio.** The sound buttons can be switched during the recording, and Snip remembers your choice. System sound starts on and the microphone starts off.
 - **Stopping.** Use the bar, the tray menu or `Ctrl+Alt+R`.
 - **The file.** Recordings are saved as MP4 (H.264 video, AAC audio) to `Videos\Screen Recordings`. Snip uses the PC's hardware encoder when there is one, and DXGI Desktop Duplication when the area is on a single screen. You can change the folder and the frame rate in the settings.

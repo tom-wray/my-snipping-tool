@@ -1,15 +1,15 @@
-//! Timed capture: after you choose the area, a frame marks it and a large countdown shows
-//! next to it. When it reaches zero the area is captured live (so open menus, hover states and
-//! tooltips are included). Esc or a click on the countdown cancels.
+//! Countdowns: before a timed capture, and before a recording starts.
+//!
+//! After you choose the area, a frame marks it and a solid card in the middle of it counts
+//! down 3, 2, 1. When it reaches zero the card disappears and the area is captured live (so
+//! open menus and hover states are included), or the recording begins. Esc or a click on the
+//! card cancels. The card and frame are excluded from capture.
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-use std::cell::Cell;
-use std::rc::Rc;
 
 use crate::capture;
 use crate::frame;
@@ -23,53 +23,8 @@ const TICK: usize = 1;
 const SHOOT: usize = 2;
 const ESC_ID: i32 = 1;
 
-/// The large, see-through number in the middle of the area. Clicks pass through it.
-struct BigNumber {
-    left: Rc<Cell<u32>>,
-    rt: Option<ID2D1HwndRenderTarget>,
-}
-
-impl Handler for BigNumber {
-    fn msg(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
-        unsafe {
-            match msg {
-                WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    BeginPaint(hwnd, &mut ps);
-                    let (w, h) = win::client_size(hwnd);
-                    if self.rt.is_none() {
-                        self.rt = gfx::hwnd_target(hwnd, w as u32, h as u32).ok();
-                    }
-                    if let Some(rt) = self.rt.clone() {
-                        if let Ok(p) = Painter::new(&rt) {
-                            let t = theme::current();
-                            let (w, h) = (w as f32, h as f32);
-                            rt.BeginDraw();
-                            // Colour-keyed background: everything magenta is invisible.
-                            rt.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }));
-                            let r = w.min(h) / 2.0 - 2.0;
-                            p.ellipse(w / 2.0, h / 2.0, r, r, theme::rgb(0x1F1F1F));
-                            p.ellipse_stroke(w / 2.0, h / 2.0, r - r * 0.06, r - r * 0.06, t.accent, r * 0.09);
-                            let n = self.left.get().to_string();
-                            p.text(&n, rf(0.0, 0.0, w, h * 0.98), r * 1.15, 700, theme::rgb(0xFFFFFF), Align::Center);
-                            let _ = rt.EndDraw(None, None);
-                        }
-                    }
-                    let _ = EndPaint(hwnd, &ps);
-                    Some(LRESULT(0))
-                }
-                WM_ERASEBKGND => Some(LRESULT(1)),
-                WM_NCHITTEST => Some(LRESULT(HTTRANSPARENT as isize)),
-                _ => None,
-            }
-        }
-    }
-}
-
 struct Countdown {
     left: u32,
-    shown: Rc<Cell<u32>>,
-    big: HWND,
     purpose: Purpose,
     area: Rect,
     lasso: Option<Vec<(f32, f32)>>,
@@ -82,8 +37,8 @@ struct Countdown {
 
 impl Countdown {
     fn cancel(&mut self, hwnd: HWND) {
+        crate::info!("countdown cancelled");
         unsafe {
-            let _ = DestroyWindow(self.big);
             let _ = DestroyWindow(self.frame);
             let _ = DestroyWindow(hwnd);
         }
@@ -98,24 +53,25 @@ impl Countdown {
         let Ok(p) = Painter::new(&rt) else { return };
         let t = theme::current();
         let s = self.scale;
+        let (w, h) = (w as f32, h as f32);
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&t.surface));
-            p.stroke(gfx::inset(rf(0.0, 0.0, w as f32, h as f32), 0.5), t.surface_border, 1.0);
-            let cy = h as f32 / 2.0;
-            let r = 24.0 * s;
-            let cx = 14.0 * s + r;
+            p.stroke(gfx::inset(rf(0.0, 0.0, w, h), 0.5), t.surface_border, 1.0);
+            // Big number in an accent ring.
+            let r = 52.0 * s;
+            let (cx, cy) = (w / 2.0, 22.0 * s + r);
             p.ellipse(cx, cy, r, r, t.accent);
-            p.text(&self.left.to_string(), rf(cx - r, cy - r, 2.0 * r, 2.0 * r), 26.0 * s, 700, t.on_accent, Align::Center);
-            let tx = cx + r + 14.0 * s;
+            p.text(&self.left.to_string(), rf(cx - r, cy - r, 2.0 * r, 2.0 * r * 0.98), 60.0 * s, 700, t.on_accent, Align::Center);
             let what = match self.purpose {
+                Purpose::Record => "Recording starts in",
                 Purpose::Text => "Copying text in",
-                Purpose::Record => "Recording in",
                 _ => "Capturing in",
             };
             let label = format!("{what} {} second{}", self.left, if self.left == 1 { "" } else { "s" });
-            p.text(&label, rf(tx, cy - 20.0 * s, w as f32 - tx, 20.0 * s), 14.0 * s, 600, t.text, Align::Left);
-            p.text("Esc or click here to cancel", rf(tx, cy + 1.0 * s, w as f32 - tx, 18.0 * s), 12.0 * s, 400, t.text_dim, Align::Left);
+            let ty = cy + r + 14.0 * s;
+            p.text(&label, rf(0.0, ty, w, 22.0 * s), 15.0 * s, 600, t.text, Align::Center);
+            p.text("Esc or click here to cancel", rf(0.0, ty + 24.0 * s, w, 18.0 * s), 12.0 * s, 400, t.text_dim, Align::Center);
             let _ = rt.EndDraw(None, None);
         }
     }
@@ -132,28 +88,31 @@ impl Handler for Countdown {
                     let _ = EndPaint(hwnd, &ps);
                     Some(LRESULT(0))
                 }
+                WM_ERASEBKGND => Some(LRESULT(1)),
                 WM_TIMER if wp.0 == TICK => {
                     self.left = self.left.saturating_sub(1);
-                    self.shown.set(self.left);
                     if self.left == 0 {
                         let _ = KillTimer(Some(hwnd), TICK);
-                        // Hide our windows, give the screen a moment to repaint, then capture.
+                        // Hide our windows, give the screen a moment to repaint, then go.
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                        let _ = DestroyWindow(self.big);
                         let _ = DestroyWindow(self.frame);
                         SetTimer(Some(hwnd), SHOOT, 150, None);
                     } else {
                         win::invalidate(hwnd);
-                        win::invalidate(self.big);
                     }
                     Some(LRESULT(0))
                 }
                 WM_TIMER if wp.0 == SHOOT => {
                     let _ = KillTimer(Some(hwnd), SHOOT);
-                    let mut image = crate::hdr::grab(self.area);
-                    if let Some(poly) = &self.lasso {
-                        image.mask_polygon(poly);
-                    }
+                    let image = if self.purpose == Purpose::Record {
+                        crate::image::Image::new(0, 0) // recording reads the live screen itself
+                    } else {
+                        let mut img = crate::hdr::grab(self.area);
+                        if let Some(poly) = &self.lasso {
+                            img.mask_polygon(poly);
+                        }
+                        img
+                    };
                     let sel = Selection { image, rect: self.area, flip: self.flip, window: self.window };
                     let purpose = self.purpose;
                     let _ = DestroyWindow(hwnd);
@@ -180,54 +139,27 @@ impl Handler for Countdown {
 }
 
 /// Starts a countdown for `area` (virtual-desktop pixels). `lasso` is a freeform outline
-/// relative to the area.
+/// relative to the area; `window` is the window that was clicked, if any.
 pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f32)>>, flip: bool, window: isize) {
     let mons = capture::monitors();
     let mon = capture::monitor_at(&mons, area.x + area.w / 2, area.y + area.h / 2);
     let s = mon.scale();
-    let (w, h) = ((290.0 * s) as i32, (68.0 * s) as i32);
-    let gap = (14.0 * s) as i32;
-    // Just above the area if there's room, otherwise below, otherwise inside at the top.
-    let x = (area.x + (area.w - w) / 2).clamp(mon.work.x + 8, mon.work.right() - w - 8);
-    let y = if area.y - gap - h >= mon.work.y {
-        area.y - gap - h
-    } else if area.bottom() + gap + h <= mon.work.bottom() {
-        area.bottom() + gap
-    } else {
-        area.y + gap
-    };
-    info!("countdown {secs}s for {:?} ({:?})", area, purpose);
-    let frame = frame::show(area);
+    let (w, h) = ((300.0 * s) as i32, (210.0 * s) as i32);
+    // Centred on the area (kept on its screen).
+    let x = (area.x + (area.w - w) / 2).clamp(mon.work.x + 8, (mon.work.right() - w - 8).max(mon.work.x + 8));
+    let y = (area.y + (area.h - h) / 2).clamp(mon.work.y + 8, (mon.work.bottom() - h - 8).max(mon.work.y + 8));
     let secs = secs.max(1);
-    let shown = Rc::new(Cell::new(secs));
-    // Big number in the middle of the area, sized to it (but never tiny or huge).
-    let d = ((area.w.min(area.h) as f32 * 0.45).clamp(110.0 * s, 240.0 * s)) as i32;
-    let big = win::create(
-        "SnipCountdownBig",
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        WS_POPUP,
-        "",
-        area.x + (area.w - d) / 2,
-        area.y + (area.h - d) / 2,
-        d,
-        d,
-        None,
-        BigNumber { left: shown.clone(), rt: None },
-    );
-    unsafe {
-        // Magenta is see-through; the rest is drawn at 85% so you can still see behind it.
-        let _ = SetLayeredWindowAttributes(big, windows::Win32::Foundation::COLORREF(0x00FF00FF), 217, LWA_COLORKEY | LWA_ALPHA);
-        let _ = SetWindowDisplayAffinity(big, WDA_EXCLUDEFROMCAPTURE);
-        let _ = ShowWindow(big, SW_SHOWNOACTIVATE);
-    }
-    let cd = Countdown { left: secs, shown, big, purpose, area, lasso, flip, window, frame, scale: s, rt: None };
-    let hwnd = win::create("SnipCountdown", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "", x, y, w, h, None, cd);
+    crate::info!("countdown {secs}s for {:?} ({:?}) shown at {},{}", area, purpose, x, y);
+    let frame = frame::show(area);
+    let cd = Countdown { left: secs, purpose, area, lasso, flip, window, frame, scale: s, rt: None };
+    let hwnd = win::create("SnipCountdown", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "Snip countdown", x, y, w, h, None, cd);
     theme::style_popup(hwnd, false);
     unsafe {
-        // Keep the countdown itself out of the capture even if it overlaps the area.
+        // Never in the capture, even though it sits over the area.
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = RegisterHotKey(Some(hwnd), ESC_ID, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0 as u32);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(Some(hwnd), TICK, 1000, None);
     }
 }

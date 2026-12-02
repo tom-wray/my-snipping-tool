@@ -323,6 +323,12 @@ impl Overlay {
             crate::countdown::start(secs, purpose, area, local, flip, self.picked.take().unwrap_or(0));
             return;
         }
+        if purpose == Purpose::Record && crate::settings::get().record_countdown {
+            // A 3-2-1 so it's clear when recording begins.
+            self.close(hwnd);
+            crate::countdown::start(3, purpose, area, None, flip, self.picked.take().unwrap_or(0));
+            return;
+        }
         if purpose == Purpose::Record {
             // Recording needs the live screen, not the frozen one.
             self.close(hwnd);

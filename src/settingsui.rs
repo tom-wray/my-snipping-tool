@@ -82,6 +82,7 @@ fn entries() -> Vec<Entry> {
         row("Keep a capture history", "Recent captures in the tray menu", Toggle(|s| s.history, |s, v| s.history = v)),
         H("Recording"),
         row("Recordings folder", "", Folder(|s| s.video_dir.clone(), |s, v| s.video_dir = v)),
+        row("Count down before recording", "3, 2, 1 in the middle of the area, then recording starts", Toggle(|s| s.record_countdown, |s, v| s.record_countdown = v)),
         row("Frame rate", "", Choice(&["30 fps", "60 fps"], |s| (s.video_fps >= 60) as usize, |s, v| s.video_fps = if v == 1 { 60 } else { 30 })),
         row("Show clicks", "A ripple where you click", Toggle(|s| s.click_highlights, |s, v| s.click_highlights = v)),
         row("Follow a recorded window", "When recording a window, keep up if it moves", Toggle(|s| s.follow_window, |s, v| s.follow_window = v)),

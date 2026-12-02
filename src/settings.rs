@@ -47,6 +47,8 @@ pub struct Settings {
     pub click_highlights: bool,
     pub follow_window: bool,
     pub webcam: bool,
+    /// Count down 3-2-1 before a recording starts.
+    pub record_countdown: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +78,7 @@ impl Default for Settings {
             click_highlights: true,
             follow_window: true,
             webcam: false,
+            record_countdown: true,
         }
     }
 }
@@ -174,6 +177,7 @@ pub fn load() {
                     "click_highlights" => s.click_highlights = parse_bool(v),
                     "follow_window" => s.follow_window = parse_bool(v),
                     "webcam" => s.webcam = parse_bool(v),
+                    "record_countdown" => s.record_countdown = parse_bool(v),
                     _ => {}
                 }
             }
@@ -232,6 +236,7 @@ edit_after_record = {}\r\n\
 click_highlights = {}\r\n\
 follow_window = {}\r\n\
 webcam = {}\r\n\
+record_countdown = {}\r\n\
 \r\n\
 [history]\r\n\
 history = {}\r\n\
@@ -261,6 +266,7 @@ theme = {}\r\n",
         b(s.click_highlights),
         b(s.follow_window),
         b(s.webcam),
+        b(s.record_countdown),
         b(s.history),
         s.history_max,
         match s.theme {

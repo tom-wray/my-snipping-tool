@@ -11,8 +11,14 @@ use windows::Win32::System::Com::CoTaskMemFree;
 
 use crate::image::Image;
 
+pub const STARTING: u8 = 1;
+pub const LIVE: u8 = 2;
+pub const FAILED: u8 = 3;
+
 pub struct Webcam {
     pub latest: Arc<Mutex<Option<Image>>>,
+    /// STARTING, LIVE (frames arriving) or FAILED.
+    pub state: Arc<std::sync::atomic::AtomicU8>,
     stop: Arc<AtomicBool>,
 }
 
@@ -21,20 +27,22 @@ impl Webcam {
     pub fn start(size: i32) -> Webcam {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let (l2, s2) = (latest.clone(), stop.clone());
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(STARTING));
+        let (l2, s2, st2) = (latest.clone(), stop.clone(), state.clone());
         std::thread::spawn(move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
                 let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
             }
-            if let Err(e) = run(size, &l2, &s2) {
+            if let Err(e) = run(size, &l2, &s2, &st2) {
                 crate::warn!("webcam unavailable: {e}");
+                st2.store(FAILED, Ordering::Relaxed);
             }
             unsafe {
                 let _ = MFShutdown();
             }
         });
-        Webcam { latest, stop }
+        Webcam { latest, state, stop }
     }
 }
 
@@ -44,7 +52,7 @@ impl Drop for Webcam {
     }
 }
 
-fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool) -> Result<(), String> {
+fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std::sync::atomic::AtomicU8) -> Result<(), String> {
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1).map_err(|e| e.message().to_string())?;
@@ -117,17 +125,27 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool) -> Result<()
             if let Ok(mut l) = latest.lock() {
                 *l = Some(small);
             }
+            state.store(LIVE, Ordering::Relaxed);
         }
         let _ = source.Shutdown();
         Ok(())
     }
 }
 
+pub fn bubble_margin(scale: f32) -> i32 {
+    (16.0 * scale) as i32
+}
+
+/// Bubble diameter for a recorded area.
+pub fn bubble_size(w: i32, h: i32) -> i32 {
+    ((w.min(h) as f32 * 0.24) as i32).clamp(96, 320)
+}
+
 /// Draws `cam` as a round bubble into a bottom-up 32-bit frame of size w×h, in the
 /// bottom-right corner, with a white ring.
 pub fn stamp(bits: &mut [u8], w: i32, h: i32, cam: &Image, scale: f32) {
     let d = cam.w;
-    let margin = (16.0 * scale) as i32;
+    let margin = bubble_margin(scale);
     let x0 = w - d - margin;
     let y0 = h - d - margin; // top-down
     if x0 < 0 || y0 < 0 {
