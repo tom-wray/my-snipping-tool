@@ -108,6 +108,13 @@ impl Decoder {
                     self.eof = true;
                     return None;
                 }
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    // The decoder pads frames to whole macroblocks (1002 wide -> 1008) once it
+                    // starts, so the row pitch read at open no longer holds.
+                    if let Ok(s) = self.reader.GetCurrentMediaType(VIDEO).and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE)) {
+                        self.stride = s as i32;
+                    }
+                }
                 let Some(sample) = sample else { continue };
                 let img = self.to_image(&sample)?;
                 self.pos = ts as f64 / 1e7;
@@ -147,7 +154,7 @@ impl Decoder {
                 }
                 if pitch * (h as usize - 1) + row <= len as usize {
                     for y in 0..h as usize {
-                        let src_row = if self.stride < 0 { h as usize - 1 - y } else { y };
+                        let src_row = if self.stride < 0 { len as usize / pitch - 1 - y } else { y };
                         std::ptr::copy_nonoverlapping(p.add(src_row * pitch), img.px.as_mut_ptr().add(y * row), row);
                     }
                 }
@@ -602,5 +609,42 @@ mod tests {
         }
         data.extend(std::iter::repeat(255).take(5000));
         assert_eq!(unlzw(&lzw(&data)), data);
+    }
+
+    /// A vertical stripe must stay vertical through encode + decode at widths that aren't a
+    /// multiple of 16 (recordings came out sheared). Sizes are even, as
+    /// recording and export round them. Leaves the files in %TEMP% for ffmpeg checks.
+    #[test]
+    fn odd_sizes_round_trip_unsheared() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        startup();
+        for (w, h) in [(1002, 480), (1364, 778), (1250, 702), (640, 360)] {
+            let path = std::env::temp_dir().join(format!("snip-shear-{w}x{h}.mp4"));
+            let _ = std::fs::remove_file(&path);
+            let mut img = Image::new(w, h);
+            let x0 = w / 2;
+            for y in 0..h as usize {
+                for x in x0..x0 + 8 {
+                    let i = y * w as usize * 4 + x as usize * 4;
+                    img.px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            let wr = Mp4Writer::create(&path, w as u32, h as u32, 30, false).unwrap();
+            for f in 0..10 {
+                wr.video(&img, f as f64 / 30.0, 1.0 / 30.0).unwrap();
+            }
+            wr.finish().unwrap();
+            let mut dec = Decoder::open(&path).unwrap();
+            assert_eq!((dec.info.w, dec.info.h), (w, h));
+            let (_, out) = dec.next().unwrap();
+            // Brightest column in a row should be inside the stripe at the top and the bottom.
+            let peak = |y: i32| (0..w).max_by_key(|&x| out.px[(y * w + x) as usize * 4 + 1]).unwrap();
+            for y in [2, h / 2, h - 3] {
+                let px = peak(y);
+                assert!((x0..x0 + 8).contains(&px), "{w}x{h}: row {y} stripe at {px}, expected {x0}..{}", x0 + 8);
+            }
+        }
     }
 }
