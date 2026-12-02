@@ -367,7 +367,7 @@ impl Drop for Grabber {
     }
 }
 
-fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isize) -> std::result::Result<PathBuf, String> {
+fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isize, warm_cam: Option<crate::webcam::Webcam>) -> std::result::Result<PathBuf, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("Media Foundation isn't available: {}", e.message()))?;
@@ -381,7 +381,7 @@ fn run(area: Rect, fps: u32, shared: Arc<Shared>, window: isize, frame_hwnd: isi
             grabber.dupl = None; // the area may move between screens
         }
         let vs = capture::virtual_screen();
-        let mut cam: Option<crate::webcam::Webcam> = None;
+        let mut cam = warm_cam;
         let cam_size = crate::webcam::bubble_size(area.w, area.h);
         info!("recording {:?} at {} fps using {}", area, fps, if grabber.dupl.is_some() { "Desktop Duplication" } else { "GDI" });
         let mut sys = audio::Source::open(true);
@@ -776,6 +776,8 @@ impl Handler for Bar {
 /// Starts recording `area` (virtual-desktop pixels).
 /// Starts recording `area` (virtual-desktop pixels); `window` is the window to follow, if any.
 pub fn start(area: Rect, window: isize) {
+    // Taken first so an early return below stops it.
+    let warm_cam = crate::webcam::take_warm();
     if is_active() {
         return;
     }
@@ -844,7 +846,7 @@ pub fn start(area: Rect, window: isize) {
     let frame_ptr = frame.0 as isize;
     let bar_ptr = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let r = run(area, fps, shared, window, frame_ptr);
+        let r = run(area, fps, shared, window, frame_ptr, warm_cam);
         let ptr = Box::into_raw(Box::new(r));
         unsafe {
             let _ = PostMessageW(Some(HWND(bar_ptr as *mut _)), WM_DONE, WPARAM(0), LPARAM(ptr as isize));

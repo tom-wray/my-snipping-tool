@@ -30,6 +30,51 @@ pub struct Info {
     pub has_audio: bool,
 }
 
+/// Copies an RGB32 sample into an image. `stride` is the media type's row pitch (negative:
+/// bottom-up), used when the buffer has no 2D access.
+pub fn sample_image(sample: &IMFSample, w: i32, h: i32, stride: i32) -> Option<Image> {
+    unsafe {
+        // Prefer the frame's own buffer: it knows its row pitch. ConvertToContiguousBuffer can
+        // return a plain buffer that doesn't.
+        let buf = match sample.GetBufferCount() {
+            Ok(1) => sample.GetBufferByIndex(0).ok()?,
+            _ => sample.ConvertToContiguousBuffer().ok()?,
+        };
+        let mut img = Image::new(w, h);
+        let row = w as usize * 4;
+        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+            let mut p: *mut u8 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            b2.Lock2D(&mut p, &mut pitch).ok()?;
+            for y in 0..h as usize {
+                let src = p.offset(y as isize * pitch as isize);
+                std::ptr::copy_nonoverlapping(src, img.px.as_mut_ptr().add(y * row), row);
+            }
+            let _ = b2.Unlock2D();
+        } else {
+            let mut p: *mut u8 = std::ptr::null_mut();
+            let mut len = 0u32;
+            buf.Lock(&mut p, None, Some(&mut len)).ok()?;
+            let mut pitch = stride.unsigned_abs() as usize;
+            if pitch < row || pitch * h as usize > len as usize {
+                // The stride didn't fit this buffer; work it out from its size.
+                pitch = (len as usize / h.max(1) as usize).max(row);
+            }
+            if pitch * (h as usize - 1) + row <= len as usize {
+                for y in 0..h as usize {
+                    let src_row = if stride < 0 { len as usize / pitch - 1 - y } else { y };
+                    std::ptr::copy_nonoverlapping(p.add(src_row * pitch), img.px.as_mut_ptr().add(y * row), row);
+                }
+            }
+            let _ = buf.Unlock();
+        }
+        for px in img.px.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Some(img)
+    }
+}
+
 /// Sequential video frame reader with seeking.
 pub struct Decoder {
     reader: IMFSourceReader,
@@ -124,47 +169,7 @@ impl Decoder {
     }
 
     fn to_image(&self, sample: &IMFSample) -> Option<Image> {
-        unsafe {
-            // Prefer the frame's own buffer: it knows its row pitch. ConvertToContiguousBuffer can
-            // return a plain buffer that doesn't.
-            let buf = match sample.GetBufferCount() {
-                Ok(1) => sample.GetBufferByIndex(0).ok()?,
-                _ => sample.ConvertToContiguousBuffer().ok()?,
-            };
-            let (w, h) = (self.info.w, self.info.h);
-            let mut img = Image::new(w, h);
-            let row = w as usize * 4;
-            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-                let mut p: *mut u8 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                b2.Lock2D(&mut p, &mut pitch).ok()?;
-                for y in 0..h as usize {
-                    let src = p.offset(y as isize * pitch as isize);
-                    std::ptr::copy_nonoverlapping(src, img.px.as_mut_ptr().add(y * row), row);
-                }
-                let _ = b2.Unlock2D();
-            } else {
-                let mut p: *mut u8 = std::ptr::null_mut();
-                let mut len = 0u32;
-                buf.Lock(&mut p, None, Some(&mut len)).ok()?;
-                let mut pitch = self.stride.unsigned_abs() as usize;
-                if pitch < row || pitch * h as usize > len as usize {
-                    // The stride didn't fit this buffer; work it out from its size.
-                    pitch = (len as usize / h.max(1) as usize).max(row);
-                }
-                if pitch * (h as usize - 1) + row <= len as usize {
-                    for y in 0..h as usize {
-                        let src_row = if self.stride < 0 { len as usize / pitch - 1 - y } else { y };
-                        std::ptr::copy_nonoverlapping(p.add(src_row * pitch), img.px.as_mut_ptr().add(y * row), row);
-                    }
-                }
-                let _ = buf.Unlock();
-            }
-            for px in img.px.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
-            Some(img)
-        }
+        sample_image(sample, self.info.w, self.info.h, self.stride)
     }
 
     /// The frame showing at time `t` (seeks if needed, then decodes forward).

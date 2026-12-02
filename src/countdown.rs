@@ -42,6 +42,7 @@ impl Countdown {
             let _ = DestroyWindow(self.frame);
             let _ = DestroyWindow(hwnd);
         }
+        drop(crate::webcam::take_warm());
     }
 
     fn paint(&mut self, hwnd: HWND) {
@@ -150,6 +151,10 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
     let y = (area.y + (area.h - h) / 2).clamp(mon.work.y + 8, (mon.work.bottom() - h - 8).max(mon.work.y + 8));
     let secs = secs.max(1);
     crate::info!("countdown {secs}s for {:?} ({:?}) shown at {},{}", area, purpose, x, y);
+    if purpose == Purpose::Record && crate::settings::get().webcam {
+        // Cameras take a moment to start; do it now so the bubble is live from the first frame.
+        crate::webcam::warm_up(area.w & !1, area.h & !1);
+    }
     let frame = frame::show(area);
     let cd = Countdown { left: secs, purpose, area, lasso, flip, window, frame, scale: s, rt: None };
     let hwnd = win::create("SnipCountdown", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "Snip countdown", x, y, w, h, None, cd);

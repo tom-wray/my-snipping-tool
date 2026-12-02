@@ -5,7 +5,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -82,9 +81,14 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message().to_string())?;
         t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.message().to_string())?;
         reader.SetCurrentMediaType(stream, None, &t).map_err(|e| e.message().to_string())?;
-        let cur = reader.GetCurrentMediaType(stream).map_err(|e| e.message().to_string())?;
-        let fs = cur.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|e| e.message().to_string())?;
-        let (w, h) = ((fs >> 32) as i32, (fs & 0xFFFF_FFFF) as i32);
+        // Frame size and row pitch; the camera may change them after it starts.
+        let format = || -> Result<(i32, i32, i32), String> {
+            let cur = reader.GetCurrentMediaType(stream).map_err(|e| e.message().to_string())?;
+            let fs = cur.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|e| e.message().to_string())?;
+            let (w, h) = ((fs >> 32) as i32, (fs & 0xFFFF_FFFF) as i32);
+            Ok((w, h, cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(w * 4)))
+        };
+        let (mut w, mut h, mut stride) = format()?;
         crate::info!("webcam started at {w}x{h}");
 
         while !stop.load(Ordering::Relaxed) {
@@ -93,24 +97,12 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
             if reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).is_err() {
                 break;
             }
-            let Some(sample) = sample else { continue };
-            let buf = match sample.GetBufferCount() {
-                Ok(1) => sample.GetBufferByIndex(0),
-                _ => sample.ConvertToContiguousBuffer(),
-            };
-            let Ok(buf) = buf else { continue };
-            let mut img = Image::new(w, h);
-            let row = w as usize * 4;
-            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-                let mut p: *mut u8 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                if b2.Lock2D(&mut p, &mut pitch).is_ok() {
-                    for y in 0..h as usize {
-                        std::ptr::copy_nonoverlapping(p.offset(y as isize * pitch as isize), img.px.as_mut_ptr().add(y * row), row);
-                    }
-                    let _ = b2.Unlock2D();
-                }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                (w, h, stride) = format()?;
             }
+            let Some(sample) = sample else { continue };
+            // Webcam buffers are often plain (not 2D) buffers, so this needs the stride.
+            let Some(img) = crate::media::sample_image(&sample, w, h, stride) else { continue };
             // Centre square, mirrored like a mirror (what people expect from a selfie view).
             let side = w.min(h);
             let sq = img.crop(crate::util::Rect::new((w - side) / 2, (h - side) / 2, side, side));
@@ -130,6 +122,21 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
         let _ = source.Shutdown();
         Ok(())
     }
+}
+
+/// A webcam started during the recording countdown, so it's live when recording begins.
+static WARM: Mutex<Option<Webcam>> = Mutex::new(None);
+
+/// Starts the webcam ahead of a recording of a w×h area.
+pub fn warm_up(w: i32, h: i32) {
+    if let Ok(mut c) = WARM.lock() {
+        *c = Some(Webcam::start(bubble_size(w, h)));
+    }
+}
+
+/// The webcam started by `warm_up`, if any (dropping it stops it).
+pub fn take_warm() -> Option<Webcam> {
+    WARM.lock().ok().and_then(|mut c| c.take())
 }
 
 pub fn bubble_margin(scale: f32) -> i32 {
