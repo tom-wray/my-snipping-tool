@@ -97,11 +97,12 @@ impl Welcome {
                 }
                 y += 44.0 * s;
             }
-            let tips = "Tips: hold Ctrl as you select to just copy  ·  hold Shift as you let go to adjust the area first  ·  the dropdown in the capture bar switches to video, text, colour or a timer";
+            let ctrl = if st.after_capture == settings::AfterCapture::Clipboard { "open the editor" } else { "just copy" };
+            let tips = format!("Tips: hold Ctrl as you select to {ctrl}  ·  hold Shift as you let go to adjust the area first  ·  the dropdown in the capture bar switches to video, text, colour or a timer");
             let fmt = gfx::text_format_ex(12.0 * s, 400, Align::Left, true);
             let _ = fmt.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP);
             p.rt.DrawText(
-                &util::utf16(tips),
+                &util::utf16(&tips),
                 &fmt,
                 &rf(x, y + 8.0 * s, w as f32 - 2.0 * x, 60.0 * s),
                 p.b(t.text_dim),

@@ -766,19 +766,23 @@ impl Overlay {
             (Purpose::Record, Mode::Window) => "Click the window to record  ·  Esc cancels",
             (Purpose::Record, Mode::Screen) => "Click the screen to record  ·  Esc cancels",
             (Purpose::Record, _) => "Select the area to record  ·  Esc cancels",
-            (_, Mode::Region) => "Drag to select  ·  click a window  ·  hold Ctrl to just copy  ·  Esc cancels",
-            (_, Mode::Freeform) => "Draw around what you want  ·  hold Ctrl to just copy  ·  Esc cancels",
-            (_, Mode::Window) => "Click a window  ·  hold Ctrl to just copy  ·  Esc cancels",
-            (_, Mode::Screen) => "Click a screen  ·  hold Ctrl to just copy  ·  Esc cancels",
+            (_, Mode::Region) => "Drag to select  ·  click a window  ·  {ctrl}  ·  Esc cancels",
+            (_, Mode::Freeform) => "Draw around what you want  ·  {ctrl}  ·  Esc cancels",
+            (_, Mode::Window) => "Click a window  ·  {ctrl}  ·  Esc cancels",
+            (_, Mode::Screen) => "Click a screen  ·  {ctrl}  ·  Esc cancels",
         };
-        let timed;
+        // Ctrl does the opposite of the "after capturing" setting, so describe what it does now.
+        let ctrl = if crate::settings::get().after_capture == crate::settings::AfterCapture::Clipboard {
+            "hold Ctrl to open the editor"
+        } else {
+            "hold Ctrl to just copy"
+        };
+        let base = base.replace("{ctrl}", ctrl);
         let hint = match self.delay {
-            Some(d) if self.purpose != Purpose::Color => {
-                timed = format!("{d} s timer: choose the area, then get it ready  ·  {base}");
-                timed.as_str()
-            }
+            Some(d) if self.purpose != Purpose::Color => format!("{d} s timer: choose the area, then get it ready  ·  {base}"),
             _ => base,
         };
+        let hint = hint.as_str();
         let (tw, _) = gfx::measure(hint, 12.0 * s, 400);
         let w = tw + 24.0 * s;
         let h = 30.0 * s;
