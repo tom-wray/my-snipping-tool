@@ -9,6 +9,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use crate::image::Image;
+use crate::util::Rect;
 
 pub const STARTING: u8 = 1;
 pub const LIVE: u8 = 2;
@@ -134,6 +135,11 @@ pub fn warm_up(w: i32, h: i32) {
     }
 }
 
+/// Frames from the webcam started by `warm_up`, for a preview during the countdown.
+pub fn warm_frames() -> Option<Arc<Mutex<Option<Image>>>> {
+    WARM.lock().ok().and_then(|c| c.as_ref().map(|w| w.latest.clone()))
+}
+
 /// The webcam started by `warm_up`, if any (dropping it stops it).
 pub fn take_warm() -> Option<Webcam> {
     WARM.lock().ok().and_then(|mut c| c.take())
@@ -148,43 +154,240 @@ pub fn bubble_size(w: i32, h: i32) -> i32 {
     ((w.min(h) as f32 * 0.24) as i32).clamp(96, 320)
 }
 
-/// Draws `cam` as a round bubble into a bottom-up 32-bit frame of size w×h, in the
-/// bottom-right corner, with a white ring.
-pub fn stamp(bits: &mut [u8], w: i32, h: i32, cam: &Image, scale: f32) {
-    let d = cam.w;
-    let margin = bubble_margin(scale);
-    let x0 = w - d - margin;
-    let y0 = h - d - margin; // top-down
-    if x0 < 0 || y0 < 0 {
-        return;
+/// Space around the bubble for its soft shadow.
+pub fn bubble_pad(scale: f32) -> i32 {
+    (6.0 * scale).round().max(4.0) as i32
+}
+
+/// How much of the pixel at (px, py) lies inside a circle of radius `r` around (cx, cy).
+/// Exact 0/1 away from the edge; 4×4 supersampled within a pixel of it, so edges are smooth.
+fn coverage(px: i32, py: i32, cx: f32, cy: f32, r: f32) -> f32 {
+    let (fx, fy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+    let d = (fx * fx + fy * fy).sqrt();
+    if d <= r - 0.75 {
+        return 1.0;
     }
-    let r = d as f32 / 2.0;
-    let ring = (3.0 * scale).max(2.0);
-    for y in 0..d {
-        for x in 0..d {
-            let dx = x as f32 + 0.5 - r;
-            let dy = y as f32 + 0.5 - r;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > r {
-                continue;
+    if d >= r + 0.75 || r <= 0.0 {
+        return 0.0;
+    }
+    let mut n = 0;
+    for sy in 0..4 {
+        for sx in 0..4 {
+            let x = px as f32 + (sx as f32 + 0.5) / 4.0 - cx;
+            let y = py as f32 + (sy as f32 + 0.5) / 4.0 - cy;
+            if x * x + y * y <= r * r {
+                n += 1;
             }
-            // Anti-aliased outer edge; white ring just inside it.
-            let edge = (r - dist).clamp(0.0, 1.0);
-            let si = ((y * d + x) * 4) as usize;
-            let (mut b, mut g, mut rr) = (cam.px[si] as f32, cam.px[si + 1] as f32, cam.px[si + 2] as f32);
-            if dist > r - ring {
-                b = 255.0;
-                g = 255.0;
-                rr = 255.0;
-            }
-            let fy = h - 1 - (y0 + y); // bottom-up
-            let di = ((fy * w + x0 + x) * 4) as usize;
-            if di + 3 >= bits.len() {
-                continue;
-            }
-            bits[di] = (bits[di] as f32 * (1.0 - edge) + b * edge) as u8;
-            bits[di + 1] = (bits[di + 1] as f32 * (1.0 - edge) + g * edge) as u8;
-            bits[di + 2] = (bits[di + 2] as f32 * (1.0 - edge) + rr * edge) as u8;
         }
     }
+    n as f32 / 16.0
+}
+
+/// The finished bubble as a premultiplied BGRA image with transparency around it: the camera
+/// picture (or a dark placeholder) in a circle of diameter `d`, a white rim and a soft shadow.
+/// Used both for the recording and for the on-screen preview, so they look identical.
+pub fn render_bubble(cam: Option<&Image>, d: i32, scale: f32) -> Image {
+    let pad = bubble_pad(scale);
+    let size = d + 2 * pad;
+    let mut out = Image::new(size, size);
+    let r = d as f32 / 2.0;
+    let c = pad as f32 + r;
+    let rim = (2.5 * scale).max(2.0);
+    let drop = 1.5 * scale;
+    for y in 0..size {
+        for x in 0..size {
+            let outer = coverage(x, y, c, c, r);
+            let inner = coverage(x, y, c, c, r - rim);
+            // Soft shadow below the bubble, fading out over `pad` pixels.
+            let (sx, sy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c - drop);
+            let sd = (sx * sx + sy * sy).sqrt();
+            let shadow = (1.0 - ((sd - r + 1.0) / pad as f32).clamp(0.0, 1.0)).powi(2) * 0.35;
+            // Camera pixel (the camera image is d×d; mapped 1:1 inside the circle).
+            let (cb, cg, cr) = match cam {
+                Some(img) if img.w > 0 => {
+                    let ix = ((x - pad) * img.w / d.max(1)).clamp(0, img.w - 1);
+                    let iy = ((y - pad) * img.h / d.max(1)).clamp(0, img.h - 1);
+                    let i = ((iy * img.w + ix) * 4) as usize;
+                    (img.px[i] as f32, img.px[i + 1] as f32, img.px[i + 2] as f32)
+                }
+                _ => (42.0, 42.0, 42.0),
+            };
+            // Composite (premultiplied): shadow, then white disk, then camera inside the rim.
+            let mut a = shadow * (1.0 - outer);
+            let (mut b, mut g, mut rr) = (0.0f32, 0.0f32, 0.0f32);
+            b += 255.0 * outer;
+            g += 255.0 * outer;
+            rr += 255.0 * outer;
+            a += outer;
+            b += (cb - 255.0) * inner;
+            g += (cg - 255.0) * inner;
+            rr += (cr - 255.0) * inner;
+            let i = ((y * size + x) * 4) as usize;
+            out.px[i] = b.clamp(0.0, 255.0) as u8;
+            out.px[i + 1] = g.clamp(0.0, 255.0) as u8;
+            out.px[i + 2] = rr.clamp(0.0, 255.0) as u8;
+            out.px[i + 3] = (a.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Blends a rendered bubble into a bottom-up 32-bit frame of size w×h, in the bottom-right
+/// corner.
+pub fn stamp(bits: &mut [u8], w: i32, h: i32, cam: &Image, scale: f32) {
+    let bubble = render_bubble(Some(cam), cam.w, scale);
+    let pad = bubble_pad(scale);
+    let x0 = w - bubble_margin(scale) - cam.w - pad;
+    let y0 = h - bubble_margin(scale) - cam.w - pad; // top-down
+    for y in 0..bubble.h {
+        let fy = y0 + y;
+        if fy < 0 || fy >= h {
+            continue;
+        }
+        let row = (h - 1 - fy) as usize; // bottom-up
+        for x in 0..bubble.w {
+            let fx = x0 + x;
+            if fx < 0 || fx >= w {
+                continue;
+            }
+            let si = ((y * bubble.w + x) * 4) as usize;
+            let a = bubble.px[si + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let di = (row * w as usize + fx as usize) * 4;
+            for k in 0..3 {
+                bits[di + k] = (bubble.px[si + k] as u32 + bits[di + k] as u32 * (255 - a) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubble_edges_are_soft() {
+        let cam = Image::new(100, 100);
+        let b = render_bubble(Some(&cam), 100, 1.0);
+        // Somewhere along the rim there are partly covered pixels (anti-aliasing).
+        let partial = b.px.chunks_exact(4).filter(|p| p[3] > 20 && p[3] < 235).count();
+        assert!(partial > 100, "{partial}");
+        // The centre is fully opaque and the corners fully clear.
+        let c = ((b.h / 2 * b.w + b.w / 2) * 4 + 3) as usize;
+        assert_eq!(b.px[c], 255);
+        assert_eq!(b.px[3], 0);
+    }
+}
+
+// ---- On-screen preview ---------------------------------------------------------------------------
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// A live view of the webcam on screen, exactly where (and exactly as) the bubble appears in
+/// the recording. It's a per-pixel-alpha window, so the edges are as smooth as in the video;
+/// excluded from capture, and clicks go through it.
+struct Preview {
+    frames: Arc<Mutex<Option<Image>>>,
+    /// Top-left of the recorded area (moves when following a window).
+    pos: Arc<Mutex<(i32, i32)>>,
+    area: Rect,
+    d: i32,
+    scale: f32,
+}
+
+const PREVIEW_TICK: usize = 1;
+
+impl Preview {
+    fn origin(&self) -> (i32, i32) {
+        let (x, y) = self.pos.lock().map(|p| *p).unwrap_or((self.area.x, self.area.y));
+        let off = bubble_margin(self.scale) + self.d + bubble_pad(self.scale);
+        (x + self.area.w - off, y + self.area.h - off)
+    }
+
+    fn update(&self, hwnd: HWND) {
+        let frame = self.frames.lock().ok().and_then(|f| f.clone());
+        let b = render_bubble(frame.as_ref(), self.d, self.scale);
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: b.w,
+                    biHeight: -b.h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            if let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                std::ptr::copy_nonoverlapping(b.px.as_ptr(), bits as *mut u8, b.px.len());
+                let old = SelectObject(mem, dib.into());
+                let (x, y) = self.origin();
+                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    Some(screen),
+                    Some(&POINT { x, y }),
+                    Some(&SIZE { cx: b.w, cy: b.h }),
+                    Some(mem),
+                    Some(&POINT { x: 0, y: 0 }),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                SelectObject(mem, old);
+                let _ = DeleteObject(dib.into());
+            }
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+    }
+}
+
+impl crate::win::Handler for Preview {
+    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_TIMER if wp.0 == PREVIEW_TICK => {
+                self.update(hwnd);
+                Some(LRESULT(0))
+            }
+            WM_NCHITTEST => Some(LRESULT(HTTRANSPARENT as isize)),
+            _ => None,
+        }
+    }
+}
+
+/// Shows the preview for a recording of `area`. Destroy the returned window to remove it.
+pub fn open_preview(frames: Arc<Mutex<Option<Image>>>, pos: Arc<Mutex<(i32, i32)>>, area: Rect, scale: f32) -> HWND {
+    let d = bubble_size(area.w & !1, area.h & !1);
+    let pv = Preview { frames, pos, area, d, scale };
+    let size = d + 2 * bubble_pad(scale);
+    let (x, y) = pv.origin();
+    let hwnd = crate::win::create(
+        "SnipCamPreview",
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_POPUP,
+        "",
+        x,
+        y,
+        size,
+        size,
+        None,
+        pv,
+    );
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SendMessageW(hwnd, WM_TIMER, Some(WPARAM(PREVIEW_TICK)), Some(LPARAM(0)));
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(Some(hwnd), PREVIEW_TICK, 50, None);
+    }
+    hwnd
 }

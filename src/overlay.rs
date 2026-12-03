@@ -87,6 +87,8 @@ enum Btn {
     AllScreens,
     /// Dropdown for the capture type (screenshot, text, colour, scrolling) and delay.
     Menu,
+    /// Recording options (webcam, sound, microphone), shown when recording.
+    Rec(crate::record::RecOption),
     Close,
 }
 
@@ -175,7 +177,11 @@ impl Overlay {
             Purpose::Capture => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen), Btn::AllScreens],
             Purpose::Text => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen)],
             Purpose::Scroll => vec![Btn::Mode(Region), Btn::Mode(Window)],
-            Purpose::Record => vec![Btn::Mode(Region), Btn::Mode(Window), Btn::Mode(Screen)],
+            Purpose::Record => {
+                let mut v = vec![Btn::Mode(Region), Btn::Mode(Window), Btn::Mode(Screen)];
+                v.extend(crate::record::REC_OPTIONS.iter().map(|o| Btn::Rec(*o)));
+                v
+            }
             Purpose::Color => vec![],
         };
         v.push(Btn::Menu);
@@ -238,6 +244,7 @@ impl Overlay {
         // Dividers go before the Menu button (when there are mode buttons) and before Close.
         let gap_before = |i: usize, b: &Btn| match b {
             Btn::Menu => i > 0,
+            Btn::Rec(crate::record::RecOption::Webcam) => true,
             Btn::Close => true,
             _ => false,
         };
@@ -440,6 +447,10 @@ impl Overlay {
             Btn::Menu => {
                 self.menu_open = !self.menu_open;
                 self.update_hover();
+                win::invalidate(hwnd);
+            }
+            Btn::Rec(o) => {
+                crate::record::set_option(o, !crate::record::option_on(o));
                 win::invalidate(hwnd);
             }
             Btn::Close => self.close(hwnd),
@@ -655,6 +666,14 @@ impl Overlay {
             } else if self.hover_btn == Some(i) {
                 p.round(inner, 4.0 * s, t.hover);
             }
+            if let Btn::Rec(o) = b {
+                if o == crate::record::RecOption::Webcam {
+                    let x = r.left - 4.5 * s;
+                    p.line(x, r.top + 8.0 * s, x, r.bottom - 8.0 * s, t.divider, 1.0);
+                }
+                crate::record::draw_option(p, t, o, r, self.hover_btn == Some(i), s);
+                continue;
+            }
             if b == Btn::Close || (b == Btn::Menu && i > 0) {
                 let x = r.left - 4.5 * s;
                 p.line(x, r.top + 8.0 * s, x, r.bottom - 8.0 * s, t.divider, 1.0);
@@ -679,6 +698,7 @@ impl Overlay {
                 Btn::AllScreens => Icon::AllScreens,
                 Btn::Close => Icon::Close,
                 Btn::Menu => Icon::ChevronDown,
+                Btn::Rec(o) => crate::record::option_icon(o),
             };
             let col = if active { t.accent } else { t.text };
             icons::draw(p, icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, 16.0 * s, col);
@@ -698,6 +718,7 @@ impl Overlay {
                 Btn::Mode(Mode::Screen) => "Full screen  (S)",
                 Btn::AllScreens => "All screens  (A)",
                 Btn::Menu => "Capture type and timer",
+                Btn::Rec(o) => crate::record::option_tip(o),
                 Btn::Close => "Close  (Esc)",
             };
             let (tw, _) = gfx::measure(tip, 12.0 * s, 400);

@@ -6,6 +6,7 @@
 //! card cancels. The card and frame are excluded from capture.
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_ESCAPE};
@@ -31,6 +32,9 @@ struct Countdown {
     flip: bool,
     window: isize,
     frame: HWND,
+    /// Live webcam bubble shown during a recording countdown.
+    preview: HWND,
+    hover: Option<usize>,
     scale: f32,
     rt: Option<ID2D1HwndRenderTarget>,
 }
@@ -38,11 +42,62 @@ struct Countdown {
 impl Countdown {
     fn cancel(&mut self, hwnd: HWND) {
         crate::info!("countdown cancelled");
+        self.close_preview();
         unsafe {
             let _ = DestroyWindow(self.frame);
             let _ = DestroyWindow(hwnd);
         }
         drop(crate::webcam::take_warm());
+    }
+
+    /// The recording option toggles along the bottom of the card (recordings only).
+    fn toggles(&self, hwnd: HWND) -> Vec<(crate::record::RecOption, D2D_RECT_F)> {
+        if self.purpose != Purpose::Record {
+            return vec![];
+        }
+        let s = self.scale;
+        let (w, h) = win::client_size(hwnd);
+        let b = 36.0 * s;
+        let n = crate::record::REC_OPTIONS.len() as f32;
+        let x0 = (w as f32 - n * b - (n - 1.0) * 6.0 * s) / 2.0;
+        crate::record::REC_OPTIONS
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (*o, rf(x0 + i as f32 * (b + 6.0 * s), h as f32 - b - 14.0 * s, b, b)))
+            .collect()
+    }
+
+    fn open_preview(&mut self) {
+        if self.preview.0.is_null() {
+            if let Some(frames) = crate::webcam::warm_frames() {
+                let pos = std::sync::Arc::new(std::sync::Mutex::new((self.area.x, self.area.y)));
+                self.preview = crate::webcam::open_preview(frames, pos, self.area, self.scale);
+            }
+        }
+    }
+
+    fn close_preview(&mut self) {
+        if !self.preview.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.preview);
+            }
+            self.preview = HWND(std::ptr::null_mut());
+        }
+    }
+
+    fn toggle(&mut self, hwnd: HWND, o: crate::record::RecOption) {
+        let on = !crate::record::option_on(o);
+        crate::record::set_option(o, on);
+        if o == crate::record::RecOption::Webcam {
+            if on {
+                crate::webcam::warm_up(self.area.w & !1, self.area.h & !1);
+                self.open_preview();
+            } else {
+                self.close_preview();
+                drop(crate::webcam::take_warm());
+            }
+        }
+        win::invalidate(hwnd);
     }
 
     fn paint(&mut self, hwnd: HWND) {
@@ -72,14 +127,18 @@ impl Countdown {
             let label = format!("{what} {} second{}", self.left, if self.left == 1 { "" } else { "s" });
             let ty = cy + r + 14.0 * s;
             p.text(&label, rf(0.0, ty, w, 22.0 * s), 15.0 * s, 600, t.text, Align::Center);
-            p.text("Esc or click here to cancel", rf(0.0, ty + 24.0 * s, w, 18.0 * s), 12.0 * s, 400, t.text_dim, Align::Center);
+            let hint = if self.purpose == Purpose::Record { "Esc or click the number to cancel" } else { "Esc or click here to cancel" };
+            p.text(hint, rf(0.0, ty + 24.0 * s, w, 18.0 * s), 12.0 * s, 400, t.text_dim, Align::Center);
+            for (i, (o, r)) in self.toggles(hwnd).into_iter().enumerate() {
+                crate::record::draw_option(&p, &t, o, r, self.hover == Some(i), s);
+            }
             let _ = rt.EndDraw(None, None);
         }
     }
 }
 
 impl Handler for Countdown {
-    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         unsafe {
             match msg {
                 WM_PAINT => {
@@ -97,6 +156,8 @@ impl Handler for Countdown {
                         // Hide our windows, give the screen a moment to repaint, then go.
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         let _ = DestroyWindow(self.frame);
+                        // The recording shows its own preview.
+                        self.close_preview();
                         SetTimer(Some(hwnd), SHOOT, 150, None);
                     } else {
                         win::invalidate(hwnd);
@@ -120,8 +181,25 @@ impl Handler for Countdown {
                     crate::on_selection(purpose, sel);
                     Some(LRESULT(0))
                 }
-                WM_HOTKEY | WM_LBUTTONUP => {
+                WM_HOTKEY => {
                     self.cancel(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = crate::util::lparam_point(lp);
+                    match self.toggles(hwnd).into_iter().find(|(_, r)| gfx::rect_contains(r, x as f32, y as f32)) {
+                        Some((o, _)) => self.toggle(hwnd, o),
+                        None => self.cancel(hwnd),
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = crate::util::lparam_point(lp);
+                    let h = self.toggles(hwnd).iter().position(|(_, r)| gfx::rect_contains(r, x as f32, y as f32));
+                    if h != self.hover {
+                        self.hover = h;
+                        win::invalidate(hwnd);
+                    }
                     Some(LRESULT(0))
                 }
                 WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
@@ -145,7 +223,7 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
     let mons = capture::monitors();
     let mon = capture::monitor_at(&mons, area.x + area.w / 2, area.y + area.h / 2);
     let s = mon.scale();
-    let (w, h) = ((300.0 * s) as i32, (210.0 * s) as i32);
+    let (w, h) = ((300.0 * s) as i32, (if purpose == Purpose::Record { 262.0 } else { 210.0 } * s) as i32);
     // Centred on the area (kept on its screen).
     let x = (area.x + (area.w - w) / 2).clamp(mon.work.x + 8, (mon.work.right() - w - 8).max(mon.work.x + 8));
     let y = (area.y + (area.h - h) / 2).clamp(mon.work.y + 8, (mon.work.bottom() - h - 8).max(mon.work.y + 8));
@@ -156,7 +234,10 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
         crate::webcam::warm_up(area.w & !1, area.h & !1);
     }
     let frame = frame::show(area);
-    let cd = Countdown { left: secs, purpose, area, lasso, flip, window, frame, scale: s, rt: None };
+    let mut cd = Countdown { left: secs, purpose, area, lasso, flip, window, frame, preview: HWND(std::ptr::null_mut()), hover: None, scale: s, rt: None };
+    if purpose == Purpose::Record && crate::settings::get().webcam {
+        cd.open_preview();
+    }
     let hwnd = win::create("SnipCountdown", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "Snip countdown", x, y, w, h, None, cd);
     theme::style_popup(hwnd, false);
     unsafe {

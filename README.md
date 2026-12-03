@@ -93,7 +93,8 @@ The colour button also sets the size and the style of the current tool: outline,
 
 Choose **Record video** in the overlay dropdown or the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen.
 
-- **Countdown.** A 3-2-1 card appears in the middle of the area before recording starts (turn it off in Settings). Esc or a click on it cancels.
+- **Before you start.** With *Record video* chosen, the capture toolbar has webcam, system sound and microphone switches, and the countdown card has them too, so you can set them up before anything is recorded. Your choices are remembered.
+- **Countdown.** A 3-2-1 card appears in the middle of the area before recording starts (turn it off in Settings). Esc or a click on the number cancels.
 - **While recording.** A frame marks the area. A small bar shows the time, with buttons for the webcam, system sound, microphone, pause and stop. The frame and bar aren't recorded.
 - **Clicks.** Mouse clicks show as a brief yellow ripple, so viewers can see what you clicked. Turn it off in Settings.
 - **Windows that move.** When you record a window you clicked on, the recording follows it if you drag it somewhere else.

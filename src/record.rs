@@ -48,9 +48,9 @@ struct Shared {
     /// Webcam status (0 not started, then webcam::STARTING / LIVE / FAILED) and latest frame,
     /// for the on-screen preview.
     cam_state: std::sync::atomic::AtomicU8,
-    cam_frame: std::sync::Mutex<Option<Image>>,
+    cam_frame: Arc<std::sync::Mutex<Option<Image>>>,
     /// Current top-left of the recorded area (it moves when following a window).
-    area_pos: std::sync::Mutex<(i32, i32)>,
+    area_pos: Arc<std::sync::Mutex<(i32, i32)>>,
     /// Whether each audio device could be opened (set by the recording thread).
     sys_ok: AtomicBool,
     mic_ok: AtomicBool,
@@ -791,8 +791,8 @@ pub fn start(area: Rect, window: isize) {
     let mon = capture::monitor_at(&mons, area.x + area.w / 2, area.y + area.h / 2);
     let s = mon.scale();
     // Audio choices are remembered between recordings: system sound on, microphone off at first.
-    let sys_on = util::reg_get_dword("Software\\Snip", "RecordSystemAudio").map(|v| v != 0).unwrap_or(true);
-    let mic_on = util::reg_get_dword("Software\\Snip", "RecordMicrophone").map(|v| v != 0).unwrap_or(false);
+    let sys_on = option_on(RecOption::SystemSound);
+    let mic_on = option_on(RecOption::Microphone);
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         paused: AtomicBool::new(false),
@@ -800,8 +800,8 @@ pub fn start(area: Rect, window: isize) {
         mic_on: AtomicBool::new(mic_on),
         cam_on: AtomicBool::new(settings::get().webcam),
         cam_state: std::sync::atomic::AtomicU8::new(0),
-        cam_frame: std::sync::Mutex::new(None),
-        area_pos: std::sync::Mutex::new((area.x, area.y)),
+        cam_frame: Arc::new(std::sync::Mutex::new(None)),
+        area_pos: Arc::new(std::sync::Mutex::new((area.x, area.y))),
         sys_ok: AtomicBool::new(true),
         mic_ok: AtomicBool::new(true),
         elapsed_ms: AtomicU64::new(0),
@@ -857,76 +857,78 @@ pub fn start(area: Rect, window: isize) {
 
 // ---- Webcam preview -----------------------------------------------------------------------------
 
-/// A round, live view of the webcam shown on screen exactly where the bubble appears in the
-/// recording, so it's obvious the webcam is on. It's excluded from capture (the recording gets
-/// its own copy of the bubble) and clicks pass through to whatever is underneath.
-struct CamPreview {
-    shared: Arc<Shared>,
-    size: i32,
-    margin: i32,
-    area: Rect,
-    rt: Option<ID2D1HwndRenderTarget>,
+fn open_preview(shared: Arc<Shared>, area: Rect, scale: f32) -> HWND {
+    crate::webcam::open_preview(shared.cam_frame.clone(), shared.area_pos.clone(), area, scale)
 }
 
-const PREVIEW_TICK: usize = 1;
+// ---- Recording options, chosen before a recording starts --------------------------------------
 
-impl Handler for CamPreview {
-    fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
-        unsafe {
-            match msg {
-                WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    BeginPaint(hwnd, &mut ps);
-                    let d = self.size as f32;
-                    if self.rt.is_none() {
-                        self.rt = gfx::hwnd_target(hwnd, self.size as u32, self.size as u32).ok();
-                    }
-                    if let Some(rt) = self.rt.clone() {
-                        if let Ok(p) = Painter::new(&rt) {
-                            let t = theme::current();
-                            rt.BeginDraw();
-                            rt.Clear(Some(&rgb(0x202020)));
-                            let frame = self.shared.cam_frame.lock().ok().and_then(|f| f.clone());
-                            match frame.and_then(|f| gfx::bitmap(&p.rt, &f).ok()) {
-                                Some(b) => rt.DrawBitmap(&b, Some(&rf(0.0, 0.0, d, d)), 1.0, windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
-                                None => p.text("Starting webcam…", rf(0.0, 0.0, d, d), 12.0, 600, rgb(0xFFFFFF), Align::Center),
-                            }
-                            p.ellipse_stroke(d / 2.0, d / 2.0, d / 2.0 - 2.0, d / 2.0 - 2.0, t.accent, 3.0);
-                            let _ = rt.EndDraw(None, None);
-                        }
-                    }
-                    let _ = EndPaint(hwnd, &ps);
-                    Some(LRESULT(0))
-                }
-                WM_ERASEBKGND => Some(LRESULT(1)),
-                WM_NCHITTEST => Some(LRESULT(HTTRANSPARENT as isize)),
-                WM_TIMER if wp.0 == PREVIEW_TICK => {
-                    // Follow the recorded area if it moved with its window.
-                    if let Ok(pos) = self.shared.area_pos.lock() {
-                        let (x, y) = (pos.0 + self.area.w - self.margin - self.size, pos.1 + self.area.h - self.margin - self.size);
-                        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                    win::invalidate(hwnd);
-                    Some(LRESULT(0))
-                }
-                _ => None,
-            }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecOption {
+    Webcam,
+    SystemSound,
+    Microphone,
+}
+
+pub const REC_OPTIONS: [RecOption; 3] = [RecOption::Webcam, RecOption::SystemSound, RecOption::Microphone];
+
+/// Whether an option is on for the next recording (remembered between recordings).
+pub fn option_on(o: RecOption) -> bool {
+    match o {
+        RecOption::Webcam => settings::get().webcam,
+        RecOption::SystemSound => util::reg_get_dword("Software\\Snip", "RecordSystemAudio").map(|v| v != 0).unwrap_or(true),
+        RecOption::Microphone => util::reg_get_dword("Software\\Snip", "RecordMicrophone").map(|v| v != 0).unwrap_or(false),
+    }
+}
+
+pub fn set_option(o: RecOption, on: bool) {
+    match o {
+        RecOption::Webcam => {
+            let mut s = settings::get();
+            s.webcam = on;
+            settings::save(&s);
+        }
+        RecOption::SystemSound => {
+            util::reg_set_dword("Software\\Snip", "RecordSystemAudio", on as u32);
+        }
+        RecOption::Microphone => {
+            util::reg_set_dword("Software\\Snip", "RecordMicrophone", on as u32);
         }
     }
 }
 
-fn open_preview(shared: Arc<Shared>, area: Rect, scale: f32) -> HWND {
-    let size = crate::webcam::bubble_size(area.w, area.h);
-    let margin = crate::webcam::bubble_margin(scale);
-    let (x, y) = (area.right() - margin - size, area.bottom() - margin - size);
-    let pv = CamPreview { shared, size, margin, area, rt: None };
-    let hwnd = win::create("SnipCamPreview", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP, "", x, y, size, size, None, pv);
-    unsafe {
-        let rgn = CreateEllipticRgn(0, 0, size + 1, size + 1);
-        let _ = SetWindowRgn(hwnd, Some(rgn), true);
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), PREVIEW_TICK, 66, None);
+pub fn option_icon(o: RecOption) -> Icon {
+    match o {
+        RecOption::Webcam => Icon::Webcam,
+        RecOption::SystemSound => Icon::Speaker,
+        RecOption::Microphone => Icon::Mic,
     }
-    hwnd
+}
+
+pub fn option_tip(o: RecOption) -> &'static str {
+    match (o, option_on(o)) {
+        (RecOption::Webcam, true) => "Webcam bubble: on",
+        (RecOption::Webcam, false) => "Webcam bubble: off",
+        (RecOption::SystemSound, true) => "System sound: on",
+        (RecOption::SystemSound, false) => "System sound: off",
+        (RecOption::Microphone, true) => "Microphone: on",
+        (RecOption::Microphone, false) => "Microphone: off",
+    }
+}
+
+/// Draws an option as a toggle button: highlighted and accent-coloured when on, crossed out
+/// when off.
+pub fn draw_option(p: &Painter, t: &theme::Theme, o: RecOption, r: D2D_RECT_F, hover: bool, s: f32) {
+    let on = option_on(o);
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    if on {
+        p.round(gfx::inset(r, 2.0 * s), 4.0 * s, t.selected);
+    } else if hover {
+        p.round(gfx::inset(r, 2.0 * s), 4.0 * s, t.hover);
+    }
+    let col = if on { t.accent } else { t.text_dim };
+    icons::draw(p, option_icon(o), cx, cy, 16.0 * s, col);
+    if !on {
+        p.line(cx - 7.0 * s, cy + 7.0 * s, cx + 7.0 * s, cy - 7.0 * s, col, 1.5 * s);
+    }
 }
