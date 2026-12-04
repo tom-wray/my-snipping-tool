@@ -62,7 +62,10 @@ thread_local! {
     static WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
+/// Replaces the overlay state for a new capture (lparam: a boxed `Overlay`).
 const WM_RESET: u32 = WM_APP + 20;
+/// Creates the render target ahead of the first capture.
+const WM_PREPARE: u32 = WM_APP + 21;
 
 /// Which part of an adjustable selection is being dragged.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -163,6 +166,39 @@ struct Overlay {
 const TILE: i32 = 4096;
 
 impl Overlay {
+    fn new(purpose: Purpose, mode: Mode, shot: Image, origin: (i32, i32), mons: Vec<Monitor>, wins: Vec<WinInfo>, home: Monitor) -> Self {
+        Overlay {
+            purpose,
+            mode,
+            shot,
+            origin,
+            mons,
+            wins,
+            home,
+            rt: None,
+            tiles: vec![],
+            mouse: (0, 0),
+            down: None,
+            sel: None,
+            lasso: vec![],
+            hover_win: None,
+            hover_btn: None,
+            in_bar: false,
+            menu_open: false,
+            menu_hover: None,
+            delay: None,
+            magnifier: false,
+            done: false,
+            adjust: false,
+            edit: None,
+            tiles_dirty: true,
+            picked: None,
+            started: std::time::Instant::now(),
+            grab_ms: 0.0,
+            logged: false,
+        }
+    }
+
     fn scale(&self) -> f32 {
         self.home.scale()
     }
@@ -198,9 +234,21 @@ impl Overlay {
         if !self.has_mode(self.mode) {
             self.mode = Mode::Region;
         }
-        self.sel = None;
         self.lasso.clear();
         self.menu_open = false;
+        // Also leaves adjust mode, which would otherwise swallow Esc with no selection.
+        self.cancel_adjust(hwnd);
+    }
+
+    /// Drops the adjustable selection (and any handle drag) so a new one can be made.
+    fn cancel_adjust(&mut self, hwnd: HWND) {
+        if self.edit.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.adjust = false;
+        self.sel = None;
         self.update_hover();
         win::invalidate(hwnd);
     }
@@ -287,6 +335,12 @@ impl Overlay {
         self.to_client(m.rect)
     }
 
+    /// Bottom edge of the monitor under `r`'s bottom edge, so things placed below `r` stay on
+    /// screen when monitors have different heights.
+    fn screen_bottom(&self, r: Rect) -> f32 {
+        self.monitor_at_client(r.x + r.w / 2, r.bottom() - 1).bottom() as f32
+    }
+
     fn update_hover(&mut self) {
         let (x, y) = self.mouse;
         self.hover_btn = self.button_rects().iter().position(|(_, r)| gfx::rect_contains(r, x as f32, y as f32));
@@ -300,7 +354,7 @@ impl Overlay {
             }
         }
         self.hover_win = None;
-        if self.in_bar || self.down.is_some() {
+        if self.in_bar || self.down.is_some() || self.adjust {
             return;
         }
         match self.mode {
@@ -316,6 +370,8 @@ impl Overlay {
     }
 
     fn finish(&mut self, hwnd: HWND, r: Rect, lasso: Option<Vec<(f32, f32)>>) {
+        // Taken even if we bail out, so a later selection can't inherit it.
+        let window = self.picked.take().unwrap_or(0);
         let r = r.intersect(&self.shot.bounds());
         if r.w < 2 || r.h < 2 {
             return;
@@ -327,26 +383,26 @@ impl Overlay {
         if let Some(secs) = self.delay.filter(|_| purpose != Purpose::Color) {
             // Timed: the area is captured live when the countdown ends.
             self.close(hwnd);
-            crate::countdown::start(secs, purpose, area, local, flip, self.picked.take().unwrap_or(0));
+            crate::countdown::start(secs, purpose, area, local, flip, window);
             return;
         }
         if purpose == Purpose::Record && crate::settings::get().record_countdown {
             // A 3-2-1 so it's clear when recording begins.
             self.close(hwnd);
-            crate::countdown::start(3, purpose, area, None, flip, self.picked.take().unwrap_or(0));
+            crate::countdown::start(3, purpose, area, None, flip, window);
             return;
         }
         if purpose == Purpose::Record {
             // Recording needs the live screen, not the frozen one.
             self.close(hwnd);
-            crate::on_selection(purpose, Selection { image: Image::new(0, 0), flip, rect: area, window: self.picked.take().unwrap_or(0) });
+            crate::on_selection(purpose, Selection { image: Image::new(0, 0), flip, rect: area, window });
             return;
         }
         let mut image = self.shot.crop(r);
         if let Some(local) = local {
             image.mask_polygon(&local);
         }
-        let sel = Selection { image, flip, rect: area, window: self.picked.take().unwrap_or(0) };
+        let sel = Selection { image, flip, rect: area, window };
         self.close(hwnd);
         crate::on_selection(purpose, sel);
     }
@@ -399,7 +455,7 @@ impl Overlay {
         let total = bw + bh + gap;
         let mut x = r.right() as f32 - total;
         let mut y = r.bottom() as f32 + 10.0 * s;
-        if y + bh > self.shot.h as f32 - 4.0 {
+        if y + bh > self.screen_bottom(r) - 4.0 {
             y = r.bottom() as f32 - bh - 10.0 * s;
             x -= 10.0 * s;
         }
@@ -591,12 +647,12 @@ impl Overlay {
                 let (tw, _) = gfx::measure(&label, 12.0 * s, 600);
                 let lw = tw + 16.0 * s;
                 let lh = 24.0 * s;
-                let mut lx = r.left;
                 let mut ly = r.bottom + 8.0 * s;
-                if ly + lh > self.shot.h as f32 - 4.0 {
-                    ly = (r.top - lh - 8.0 * s).max(r.top + 8.0 * s);
+                if ly + lh > self.screen_bottom(b) - 4.0 {
+                    // No room below: put it just inside the top edge.
+                    ly = r.top + 8.0 * s;
                 }
-                lx = lx.max(4.0).min(self.shot.w as f32 - lw - 4.0);
+                let lx = r.left.max(4.0).min(self.shot.w as f32 - lw - 4.0);
                 p.round(rf(lx, ly, lw, lh), 6.0 * s, rgba(0x1F1F1F, 0.92));
                 p.text(&label, rf(lx, ly, lw, lh), 12.0 * s, 600, theme::rgb(0xFFFFFF), Align::Center);
             }
@@ -624,11 +680,15 @@ impl Overlay {
             if (self.magnifier || self.purpose == Purpose::Color) && magnify {
                 self.draw_magnifier(&p, &t);
             }
-            self.draw_hint(&p, &t);
+            self.draw_hint(&p);
             self.draw_menu(&p, &t);
             if rt.EndDraw(None, None).is_err() {
+                // The device was lost: recreate everything and paint again.
                 self.rt = None;
                 self.tiles.clear();
+                if !self.done {
+                    win::invalidate(hwnd);
+                }
             }
         }
         if !self.logged {
@@ -774,7 +834,7 @@ impl Overlay {
         }
     }
 
-    fn draw_hint(&self, p: &Painter, t: &theme::Theme) {
+    fn draw_hint(&self, p: &Painter) {
         if self.down.is_some() || self.in_bar || self.menu_open || self.edit.is_some() {
             return;
         }
@@ -815,7 +875,6 @@ impl Overlay {
         let x = m.x as f32 + (m.w as f32 - w) / 2.0;
         p.round(rf(x, y, w, h), h / 2.0, rgba(0x1F1F1F, 0.85));
         p.text(hint, rf(x, y, w, h), 12.0 * s, 400, theme::rgba(0xFFFFFF, 0.9), Align::Center);
-        let _ = t;
     }
 
     fn draw_magnifier(&self, p: &Painter, t: &theme::Theme) {
@@ -835,19 +894,16 @@ impl Overlay {
             y = my as f32 - 24.0 * s - size - info_h - 6.0 * s;
         }
         let box_r = rf(x, y, size, size);
-        let patch = self.shot.crop(Rect::new(mx - n / 2, my - n / 2, n, n));
-        // Pad the patch when it is cut off at a screen edge so the centre stays the cursor.
+        // The n x n pixels around the cursor; parts off the screenshot stay black so the
+        // centre is always the cursor.
         let mut full = Image::new(n, n);
-        let ox = (mx - n / 2).min(0).abs();
-        let oy = (my - n / 2).min(0).abs();
-        for yy in 0..patch.h {
-            for xx in 0..patch.w {
-                let si = ((yy * patch.w + xx) * 4) as usize;
-                let di = (((yy + oy) * n + xx + ox) * 4) as usize;
-                if di + 4 <= full.px.len() {
-                    full.px[di..di + 4].copy_from_slice(&patch.px[si..si + 4]);
-                }
-            }
+        let src = Rect::new(mx - n / 2, my - n / 2, n, n);
+        let vis = src.intersect(&self.shot.bounds());
+        for y in vis.y..vis.bottom() {
+            let si = ((y * self.shot.w + vis.x) * 4) as usize;
+            let di = (((y - src.y) * n + vis.x - src.x) * 4) as usize;
+            let len = vis.w as usize * 4;
+            full.px[di..di + len].copy_from_slice(&self.shot.px[si..si + len]);
         }
         unsafe {
             p.panel(gfx::inset(box_r, -1.0), 8.0 * s, theme::rgb(0x000000), t.surface_border, 8.0 * s);
@@ -915,7 +971,7 @@ impl Handler for Overlay {
                     win::set_cursor(c);
                     Some(LRESULT(1))
                 }
-                m if m == WM_APP + 21 => {
+                WM_PREPARE => {
                     self.ensure_target(hwnd);
                     Some(LRESULT(0))
                 }
@@ -959,12 +1015,6 @@ impl Handler for Overlay {
                         if r.w >= 2 && r.h >= 2 {
                             self.sel = Some(r);
                         }
-                        win::invalidate(hwnd);
-                        return Some(LRESULT(0));
-                    }
-                    if self.adjust {
-                        self.in_bar = self.toolbar_rect().map(|r| gfx::rect_contains(&r, self.mouse.0 as f32, self.mouse.1 as f32)).unwrap_or(false);
-                        self.hover_btn = self.button_rects().iter().position(|(_, r)| gfx::rect_contains(r, self.mouse.0 as f32, self.mouse.1 as f32));
                         win::invalidate(hwnd);
                         return Some(LRESULT(0));
                     }
@@ -1026,10 +1076,7 @@ impl Handler for Overlay {
                                 return Some(LRESULT(0));
                             }
                             if gfx::rect_contains(&cancel, x as f32, y as f32) {
-                                self.adjust = false;
-                                self.sel = None;
-                                self.update_hover();
-                                win::invalidate(hwnd);
+                                self.cancel_adjust(hwnd);
                                 return Some(LRESULT(0));
                             }
                         }
@@ -1124,10 +1171,7 @@ impl Handler for Overlay {
                 }
                 WM_RBUTTONUP => {
                     if self.adjust {
-                        self.adjust = false;
-                        self.sel = None;
-                        self.update_hover();
-                        win::invalidate(hwnd);
+                        self.cancel_adjust(hwnd);
                     } else if self.down.is_some() {
                         self.down = None;
                         self.sel = None;
@@ -1173,10 +1217,7 @@ impl Handler for Overlay {
                                 return Some(LRESULT(0));
                             }
                             VK_ESCAPE => {
-                                self.adjust = false;
-                                self.sel = None;
-                                self.update_hover();
-                                win::invalidate(hwnd);
+                                self.cancel_adjust(hwnd);
                                 return Some(LRESULT(0));
                             }
                             _ => {}
@@ -1206,6 +1247,9 @@ impl Handler for Overlay {
                             if self.purpose == Purpose::Color {
                                 self.pick_color(hwnd);
                             } else if let Some(w) = self.hover_win {
+                                if self.mode != Mode::Screen {
+                                    self.picked = self.window_handle_at(self.mouse.0, self.mouse.1);
+                                }
                                 self.finish(hwnd, w, None);
                             }
                         }
@@ -1219,11 +1263,7 @@ impl Handler for Overlay {
                                 _ => None,
                             };
                             match ch {
-                                _ if new_mode.map(|m| self.has_mode(m)).unwrap_or(false) => {
-                                    self.mode = new_mode.unwrap();
-                                    self.update_hover();
-                                    win::invalidate(hwnd);
-                                }
+                                _ if new_mode.is_some_and(|m| self.has_mode(m)) => self.press_button(hwnd, Btn::Mode(new_mode.unwrap())),
                                 'A' if self.buttons().contains(&Btn::AllScreens) => self.press_button(hwnd, Btn::AllScreens),
                                 'C' => self.pick_color(hwnd),
                                 'T' => self.set_purpose(hwnd, Purpose::Text),
@@ -1277,45 +1317,22 @@ pub fn start_timed(purpose: Purpose, mode: Mode, delay: Option<u32>) {
     let mons = capture::monitors();
     let c = util::cursor_pos();
     let home = capture::monitor_at(&mons, c.x, c.y);
-    let magnifier = crate::settings::get().magnifier;
     let ov = Overlay {
-        purpose,
-        mode,
-        shot,
-        origin: (vs.x, vs.y),
-        mons,
-        wins,
-        home,
-        rt: None,
-        tiles: vec![],
         mouse: (c.x - vs.x, c.y - vs.y),
-        down: None,
-        sel: None,
-        lasso: vec![],
-        hover_win: None,
-        hover_btn: None,
-        in_bar: false,
-        menu_open: false,
-        menu_hover: None,
         delay,
-        magnifier,
-        done: false,
-        adjust: false,
-        edit: None,
-        tiles_dirty: true,
-        picked: None,
+        magnifier: crate::settings::get().magnifier,
         started,
         grab_ms,
-        logged: false,
+        ..Overlay::new(purpose, mode, shot, (vs.x, vs.y), mons, wins, home)
     };
     ACTIVE.with(|a| a.set(true));
     let existing = HWND(WINDOW.with(|w| w.get()) as *mut _);
     let hwnd = if existing.0.is_null() {
-        let hwnd = win::create("SnipOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snip", vs.x, vs.y, vs.w, vs.h, None, ov);
-        WINDOW.with(|w| w.set(hwnd.0 as isize));
-        unsafe {
-            let off: i32 = 1;
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
+        let hwnd = create_window(vs, ov);
+        if hwnd.0.is_null() {
+            crate::warn!("could not create the overlay window");
+            ACTIVE.with(|a| a.set(false));
+            return;
         }
         hwnd
     } else {
@@ -1347,43 +1364,27 @@ pub fn prewarm() {
     }
     let vs = capture::virtual_screen();
     let mons = capture::monitors();
-    let home = mons[0];
+    let home = capture::monitor_at(&mons, 0, 0);
     let ov = Overlay {
-        purpose: Purpose::Capture,
-        mode: Mode::Region,
-        shot: Image::new(0, 0),
-        origin: (vs.x, vs.y),
-        mons,
-        wins: vec![],
-        home,
-        rt: None,
-        tiles: vec![],
-        mouse: (0, 0),
-        down: None,
-        sel: None,
-        lasso: vec![],
-        hover_win: None,
-        hover_btn: None,
-        in_bar: false,
-        menu_open: false,
-        menu_hover: None,
-        delay: None,
-        magnifier: false,
         done: true,
-        adjust: false,
-        edit: None,
-        tiles_dirty: false,
-        picked: None,
-        started: std::time::Instant::now(),
-        grab_ms: 0.0,
         logged: true,
+        ..Overlay::new(Purpose::Capture, Mode::Region, Image::new(0, 0), (vs.x, vs.y), mons, vec![], home)
     };
-    let hwnd = win::create("SnipOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snip", vs.x, vs.y, vs.w, vs.h, None, ov);
-    WINDOW.with(|w| w.set(hwnd.0 as isize));
+    let hwnd = create_window(vs, ov);
     unsafe {
-        let off: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
         // Create the render target now (the window stays hidden).
-        let _ = SendMessageW(hwnd, WM_APP + 21, None, None);
+        let _ = SendMessageW(hwnd, WM_PREPARE, None, None);
     }
+}
+
+fn create_window(vs: Rect, ov: Overlay) -> HWND {
+    let hwnd = win::create("SnipOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snip", vs.x, vs.y, vs.w, vs.h, None, ov);
+    if !hwnd.0.is_null() {
+        WINDOW.with(|w| w.set(hwnd.0 as isize));
+        unsafe {
+            let off: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
+        }
+    }
+    hwnd
 }

@@ -75,8 +75,9 @@ fn encode(v: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// Replaces the parts of `img` (a copy of the virtual screen `vs`) that are on HDR screens.
-pub fn fix(img: &mut Image, vs: Rect) {
+/// Replaces the parts of `img` (a screen copy of `vs`, in virtual-desktop pixels) that are on
+/// HDR screens.
+fn fix(img: &mut Image, vs: Rect) {
     let started = std::time::Instant::now();
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return };
@@ -96,6 +97,9 @@ pub fn fix(img: &mut Image, vs: Rect) {
                     continue;
                 }
                 let mon = Rect::from_win(desc.DesktopCoordinates);
+                if mon.intersect(&vs).is_empty() {
+                    continue;
+                }
                 if device_ctx.is_none() {
                     let (mut d, mut c) = (None, None);
                     if D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut c)).is_err() {
@@ -146,25 +150,19 @@ unsafe fn grab_output(out: &IDXGIOutput6, device: &ID3D11Device, ctx: &ID3D11Dev
             ctx.CopyResource(&staging, &tex);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-            let (w, h) = (td.Width.min(mon.w as u32) as i32, td.Height.min(mon.h as u32) as i32);
-            for y in 0..h {
+            // The part of the texture that lands inside `img`, in texture coordinates.
+            let tex_area = Rect::new(mon.x, mon.y, (td.Width as i32).min(mon.w), (td.Height as i32).min(mon.h));
+            let dst = Rect::new(vs.x, vs.y, img.w, img.h);
+            let part = tex_area.intersect(&dst).offset(-mon.x, -mon.y);
+            for y in part.y..part.bottom() {
                 let dy = mon.y - vs.y + y;
-                if dy < 0 || dy >= img.h {
-                    continue;
-                }
                 let row = (m.pData as *const u8).add(y as usize * m.RowPitch as usize) as *const u16;
-                for x in 0..w {
+                for x in part.x..part.right() {
                     let dx = mon.x - vs.x + x;
-                    if dx < 0 || dx >= img.w {
-                        continue;
-                    }
                     let p = row.add(x as usize * 4);
                     let (r, g, b) = (half_to_f32(*p) * scale, half_to_f32(*p.add(1)) * scale, half_to_f32(*p.add(2)) * scale);
                     let i = ((dy * img.w + dx) * 4) as usize;
-                    img.px[i] = encode(b);
-                    img.px[i + 1] = encode(g);
-                    img.px[i + 2] = encode(r);
-                    img.px[i + 3] = 255;
+                    img.px[i..i + 4].copy_from_slice(&[encode(b), encode(g), encode(r), 255]);
                 }
             }
             ctx.Unmap(&staging, 0);

@@ -81,7 +81,7 @@ impl Countdown {
             unsafe {
                 let _ = DestroyWindow(self.preview);
             }
-            self.preview = HWND(std::ptr::null_mut());
+            self.preview = HWND::default();
         }
     }
 
@@ -132,7 +132,10 @@ impl Countdown {
             for (i, (o, r)) in self.toggles(hwnd).into_iter().enumerate() {
                 crate::record::draw_option(&p, &t, o, r, self.hover == Some(i), s);
             }
-            let _ = rt.EndDraw(None, None);
+            if rt.EndDraw(None, None).is_err() {
+                // The device was lost: recreate the target on the next paint.
+                self.rt = None;
+            }
         }
     }
 }
@@ -156,6 +159,8 @@ impl Handler for Countdown {
                         // Hide our windows, give the screen a moment to repaint, then go.
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         let _ = DestroyWindow(self.frame);
+                        // Esc can still cancel during the pause; don't destroy a stale handle then.
+                        self.frame = HWND::default();
                         // The recording shows its own preview.
                         self.close_preview();
                         SetTimer(Some(hwnd), SHOOT, 150, None);
@@ -234,7 +239,7 @@ pub fn start(secs: u32, purpose: Purpose, area: Rect, lasso: Option<Vec<(f32, f3
         crate::webcam::warm_up(area.w & !1, area.h & !1);
     }
     let frame = frame::show(area);
-    let mut cd = Countdown { left: secs, purpose, area, lasso, flip, window, frame, preview: HWND(std::ptr::null_mut()), hover: None, scale: s, rt: None };
+    let mut cd = Countdown { left: secs, purpose, area, lasso, flip, window, frame, preview: HWND::default(), hover: None, scale: s, rt: None };
     if purpose == Purpose::Record && crate::settings::get().webcam {
         cd.open_preview();
     }

@@ -2,7 +2,7 @@
 //! recording). It's made of four solid strips just outside the area, so it shows reliably on
 //! every PC, and the strips are excluded from screen capture so they never appear in results.
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,8 +38,8 @@ impl Handler for Strip {
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut ps);
                     let c = theme::current().accent;
-                    let cref = ((c.b * 255.0) as u32) << 16 | ((c.g * 255.0) as u32) << 8 | (c.r * 255.0) as u32;
-                    let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(cref));
+                    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
+                    let brush = CreateSolidBrush(COLORREF(byte(c.b) << 16 | byte(c.g) << 8 | byte(c.r)));
                     FillRect(dc, &ps.rcPaint, brush);
                     let _ = DeleteObject(brush.into());
                     let _ = EndPaint(hwnd, &ps);

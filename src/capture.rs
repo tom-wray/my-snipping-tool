@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetLayeredWindowAttributes, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::image::Image;
@@ -79,12 +80,16 @@ pub fn monitor_at(mons: &[Monitor], x: i32, y: i32) -> Monitor {
     if let Some(m) = mons.iter().find(|m| m.rect.contains(x, y)) {
         return *m;
     }
+    // i64: squared distances across a large desktop can overflow i32.
     let dist = |m: &Monitor| {
-        let cx = x.clamp(m.rect.x, m.rect.right() - 1);
-        let cy = y.clamp(m.rect.y, m.rect.bottom() - 1);
-        (cx - x).pow(2) + (cy - y).pow(2)
+        let cx = x.clamp(m.rect.x, (m.rect.right() - 1).max(m.rect.x)) as i64;
+        let cy = y.clamp(m.rect.y, (m.rect.bottom() - 1).max(m.rect.y)) as i64;
+        (cx - x as i64).pow(2) + (cy - y as i64).pow(2)
     };
-    *mons.iter().min_by_key(|m| dist(m)).unwrap()
+    match mons.iter().min_by_key(|m| dist(m)) {
+        Some(m) => *m,
+        None => Monitor { rect: virtual_screen(), work: virtual_screen(), dpi: 96, primary: true },
+    }
 }
 
 /// Copies `r` (virtual-desktop pixels) off the screen.
@@ -161,12 +166,12 @@ pub fn windows() -> Vec<WinInfo> {
             }
         }
         let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, std::mem::size_of::<u32>() as u32);
         if cloaked != 0 {
             return BOOL(1);
         }
         let mut name = [0u16; 64];
-        let n = GetClassNameW(hwnd, &mut name) as usize;
+        let n = (GetClassNameW(hwnd, &mut name).max(0) as usize).min(name.len());
         let class = String::from_utf16_lossy(&name[..n]);
         // The desktop itself is handled as "no window".
         if class == "Progman" || class == "WorkerW" {

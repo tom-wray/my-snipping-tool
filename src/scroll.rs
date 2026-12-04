@@ -136,9 +136,11 @@ fn run(area: Rect) -> Option<Image> {
                     out.truncate(cut);
                     out_h -= footer as i32;
                 }
+                // This frame's footer can be shorter than the one first found, so the shift
+                // may reach into it; don't let `from` go below zero.
                 let h = next.h as usize;
-                let from = h - footer_rows.min(h) - dy;
                 let to = h - footer_rows.min(h);
+                let from = to.saturating_sub(dy);
                 out.extend_from_slice(&next.px[from * row..to * row]);
                 out_h += (to - from) as i32;
                 prev_hash = next_hash;
