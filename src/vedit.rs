@@ -195,6 +195,8 @@ struct VEditor {
     view_len: f64,
     /// Sound during playback.
     player: Option<AudioPreview>,
+    /// The parts and volume playback (and its sound) was started with.
+    played: (Vec<Seg>, f32),
     /// Toolbar button with keyboard focus.
     kfocus: Option<usize>,
 }
@@ -681,6 +683,7 @@ impl VEditor {
                     self.t = 0.0;
                 }
                 self.play_from = (Instant::now(), self.t);
+                self.played = (self.segs.clone(), self.volume);
                 SetTimer(Some(hwnd), TIMER_PLAY, 12, None);
                 self.player = if self.info.has_audio && self.volume > 0.0 {
                     Some(AudioPreview::start(self.path.clone(), self.segs.clone(), self.volume, self.t))
@@ -1745,6 +1748,11 @@ impl Handler for VEditor {
                     Some(LRESULT(0))
                 }
                 WM_TIMER if wp.0 == TIMER_PLAY => {
+                    // Cuts, speed or volume changed while playing: restart from here so the
+                    // clock and the sound match the new edit.
+                    if self.played.0 != self.segs || self.played.1 != self.volume {
+                        self.play(hwnd, true);
+                    }
                     let t = self.play_from.1 + self.play_from.0.elapsed().as_secs_f64();
                     if t >= self.total() {
                         self.set_t(self.total());
@@ -1962,6 +1970,7 @@ pub fn open(path: &Path) {
         view_start: 0.0,
         view_len: 0.0,
         player: None,
+        played: (vec![], 1.0),
         kfocus: None,
     };
     let title = format!("{} – Snip", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());

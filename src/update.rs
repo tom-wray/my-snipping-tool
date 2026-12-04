@@ -154,12 +154,12 @@ pub fn download(r: &Release) -> Result<PathBuf> {
     if exe.len() < 100 * 1024 || !exe.starts_with(b"MZ") {
         return Err(err("the download isn't a Windows program"));
     }
-    if let Some(sha_url) = &r.sha_url {
-        let sha = get(sha_url, "application/octet-stream")?;
-        let expected = String::from_utf8_lossy(&sha).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        if expected != sha256_hex(&exe) {
-            return Err(err("the download didn't match its checksum"));
-        }
+    // Every release publishes a checksum; refuse anything that can't be verified.
+    let sha_url = r.sha_url.as_ref().ok_or_else(|| err("the release has no checksum file"))?;
+    let sha = get(sha_url, "application/octet-stream")?;
+    let expected = String::from_utf8_lossy(&sha).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if expected != sha256_hex(&exe) {
+        return Err(err("the download didn't match its checksum"));
     }
     let p = new_path();
     std::fs::write(&p, &exe).map_err(|e| err(&format!("couldn't write the update: {e}")))?;

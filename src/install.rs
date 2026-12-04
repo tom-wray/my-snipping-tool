@@ -50,6 +50,12 @@ pub fn running_installed() -> bool {
     same_dir(&util::exe_dir(), &install_dir())
 }
 
+/// True when winget installed this copy; winget then handles installing and updating.
+pub fn managed_by_winget() -> bool {
+    let p = util::exe_path().to_string_lossy().to_ascii_lowercase();
+    p.contains("\\microsoft\\winget\\packages\\") || p.contains("\\microsoft\\winget\\links\\")
+}
+
 fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;

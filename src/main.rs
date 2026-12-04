@@ -560,7 +560,7 @@ fn do_install() {
 
 /// First run from a download: offer to install to the fixed location.
 fn offer_install() {
-    if install::running_installed() || util::reg_get_dword(SNIP_KEY, "InstallDeclined") == Some(1) {
+    if install::running_installed() || install::managed_by_winget() || util::reg_get_dword(SNIP_KEY, "InstallDeclined") == Some(1) {
         return;
     }
     let msg = format!(
@@ -592,6 +592,10 @@ fn check_for_updates(interactive: bool) {
 }
 
 fn download_update(r: update::Release) {
+    if install::managed_by_winget() {
+        toast::show(&format!("Snip {} is available", r.version), "Update it with: winget upgrade TomWray.Snip", Badge::Info, None);
+        return;
+    }
     toast::show(&format!("Downloading Snip {}…", r.version), "Snip will restart when it's ready", Badge::Info, None);
     std::thread::spawn(move || {
         let res = update::download(&r).map_err(|e| e.message().to_string());
@@ -720,7 +724,7 @@ fn tray_menu(hwnd: HWND, app: &mut App) {
         add(m, CMD_OPEN_LOG, "Open log file");
         let flags = if auto_update_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(m, flags, CMD_UPDATE_AUTO, &util::hstr("Check for updates daily"));
-        if !install::running_installed() {
+        if !install::running_installed() && !install::managed_by_winget() {
             add(m, CMD_INSTALL, "Install Snip…");
         }
         let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &util::hstr(&format!("Snip {}", update::VERSION)));

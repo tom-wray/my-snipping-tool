@@ -659,7 +659,7 @@ impl Handler for Bar {
                             let (flag, key) = if b == Btn::Sys { (&self.shared.sys_on, "RecordSystemAudio") } else { (&self.shared.mic_on, "RecordMicrophone") };
                             let on = !flag.load(Ordering::Relaxed);
                             flag.store(on, Ordering::Relaxed);
-                            util::reg_set_dword("Software\\Snip", key, on as u32);
+                            util::reg_set_dword(util::SNIP_KEY, key, on as u32);
                             win::invalidate(hwnd);
                         }
                         None => {}
@@ -803,8 +803,8 @@ pub const REC_OPTIONS: [RecOption; 3] = [RecOption::Webcam, RecOption::SystemSou
 pub fn option_on(o: RecOption) -> bool {
     match o {
         RecOption::Webcam => settings::get().webcam,
-        RecOption::SystemSound => util::reg_get_dword("Software\\Snip", "RecordSystemAudio").map(|v| v != 0).unwrap_or(true),
-        RecOption::Microphone => util::reg_get_dword("Software\\Snip", "RecordMicrophone").map(|v| v != 0).unwrap_or(false),
+        RecOption::SystemSound => util::reg_get_dword(util::SNIP_KEY, "RecordSystemAudio").map(|v| v != 0).unwrap_or(true),
+        RecOption::Microphone => util::reg_get_dword(util::SNIP_KEY, "RecordMicrophone").map(|v| v != 0).unwrap_or(false),
     }
 }
 
@@ -816,10 +816,10 @@ pub fn set_option(o: RecOption, on: bool) {
             settings::save(&s);
         }
         RecOption::SystemSound => {
-            util::reg_set_dword("Software\\Snip", "RecordSystemAudio", on as u32);
+            util::reg_set_dword(util::SNIP_KEY, "RecordSystemAudio", on as u32);
         }
         RecOption::Microphone => {
-            util::reg_set_dword("Software\\Snip", "RecordMicrophone", on as u32);
+            util::reg_set_dword(util::SNIP_KEY, "RecordMicrophone", on as u32);
         }
     }
 }
