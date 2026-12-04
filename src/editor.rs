@@ -64,6 +64,8 @@ const RESIZE_STEPS: [u32; 7] = [25, 33, 50, 75, 100, 150, 200];
 
 struct Editor {
     base: Rc<Image>,
+    /// Whether `base` has transparent pixels (freeform captures), so a checkerboard is drawn.
+    transparent: bool,
     annots: Vec<Annot>,
     crop: Rect,
     undo: Vec<Snap>,
@@ -82,7 +84,14 @@ struct Editor {
     cache: BitmapCache,
     drag: Option<Drag>,
     selected: Option<usize>,
+    /// Text annotation being typed into.
     editing: Option<usize>,
+    /// The current text edit created its annotation.
+    edit_new: bool,
+    /// The current text edit has recorded its undo step.
+    edit_undo: bool,
+    /// High surrogate from WM_CHAR waiting for its pair.
+    surrogate: Option<u16>,
     flyout: Flyout,
     hover: Option<Item>,
     mouse: (i32, i32),
@@ -210,7 +219,7 @@ impl Editor {
         let cw = (c.right - c.left - 2.0 * m).max(10.0);
         let ch = (c.bottom - c.top - 2.0 * m).max(10.0);
         if self.fit {
-            self.zoom = (cw / self.crop.w as f32).min(ch / self.crop.h as f32).min(1.0);
+            self.zoom = (cw / self.crop.w.max(1) as f32).min(ch / self.crop.h.max(1) as f32).min(1.0);
         }
         let iw = self.crop.w as f32 * self.zoom;
         let ih = self.crop.h as f32 * self.zoom;
@@ -289,15 +298,36 @@ impl Editor {
         self.annots.iter().filter_map(|a| if let Shape::Step { n, .. } = a.shape { Some(n) } else { None }).max().unwrap_or(0) + 1
     }
 
+    /// Starts typing into text annotation `i`; a new one has already pushed its undo step.
+    fn begin_edit(&mut self, i: usize, new: bool) {
+        self.editing = Some(i);
+        self.edit_new = new;
+        self.edit_undo = new;
+        self.surrogate = None;
+    }
+
+    /// Records one undo step per text edit, just before its first change.
+    fn text_changing(&mut self) {
+        if !self.edit_undo {
+            self.push_undo();
+            self.edit_undo = true;
+        }
+    }
+
+    fn edit_text(&mut self) -> Option<&mut String> {
+        match self.editing.and_then(|i| self.annots.get_mut(i)) {
+            Some(Annot { shape: Shape::Text { text, .. }, .. }) => Some(text),
+            _ => None,
+        }
+    }
+
     fn commit_text(&mut self) {
         if let Some(i) = self.editing.take() {
             if i < self.annots.len() && self.annots[i].is_degenerate() {
                 self.annots.remove(i);
-                // Drop the no-op undo step made when the empty text box was created.
-                if let Some(last) = self.undo.last() {
-                    if last.annots.len() == self.annots.len() {
-                        self.undo.pop();
-                    }
+                // A new text box left empty: its creation step is now a no-op.
+                if self.edit_new {
+                    self.undo.pop();
                 }
                 self.selected = None;
             }
@@ -327,7 +357,9 @@ impl Editor {
     fn apply_style(&mut self) {
         if let Some(i) = self.selected.or(self.editing) {
             if i < self.annots.len() && !matches!(self.annots[i].shape, Shape::Blur { .. }) {
-                if self.editing.is_none() {
+                if self.editing == Some(i) {
+                    self.text_changing();
+                } else {
                     self.push_undo();
                 }
                 self.annots[i].color = self.color;
@@ -409,12 +441,10 @@ impl Editor {
         }
     }
 
-    fn pin(&mut self, hwnd: HWND) {
+    fn pin(&mut self) {
         self.commit_text();
-        let img = self.output();
         let at = self.src.map(|r| (r.x, r.y));
-        crate::pin::open(img, at);
-        let _ = hwnd;
+        crate::pin::open(self.output(), at);
     }
 
     /// Copies text from the whole image.
@@ -467,7 +497,7 @@ impl Editor {
                     toast::show("Drag over the text to copy", "or click anywhere for the whole image", Badge::Info, None);
                 }
             }
-            Item::Pin => self.pin(hwnd),
+            Item::Pin => self.pin(),
             Item::Save => self.save(hwnd, win::shift()),
             Item::Copy => self.copy(hwnd),
         }
@@ -594,7 +624,7 @@ impl Editor {
             let ir = self.image_screen_rect();
             p.panel(gfx::inset(ir, -1.0), 2.0, rgba(0x000000, 0.0), rgba(0x000000, 0.0), 12.0 * s);
             rt.PushAxisAlignedClip(&canvas, D2D1_ANTIALIAS_MODE_ALIASED);
-            if self.base.has_transparency() {
+            if self.transparent {
                 if let Some(cb) = &self.checker {
                     rt.FillRectangle(&ir, cb);
                 }
@@ -676,9 +706,12 @@ impl Editor {
             self.draw_tooltip(&p, &t, hwnd);
 
             if rt.EndDraw(None, None).is_err() {
+                // Device lost: everything tied to the old target is rebuilt on the next paint.
                 self.rt = None;
                 self.base_bmp = None;
+                self.checker = None;
                 cache.clear();
+                win::invalidate(hwnd);
             }
         }
         self.cache = cache;
@@ -922,7 +955,7 @@ impl Editor {
                 self.selected = hit;
                 if let Some(i) = hit {
                     if dbl && matches!(self.annots[i].shape, Shape::Text { .. }) {
-                        self.editing = Some(i);
+                        self.begin_edit(i, false);
                         self.selected = None;
                         self.color = self.annots[i].color;
                         self.weight = self.annots[i].weight;
@@ -936,14 +969,14 @@ impl Editor {
                 if let Some(i) = text_hit {
                     if self.editing != Some(i) {
                         self.commit_text();
-                        self.editing = Some(i);
+                        self.begin_edit(i, false);
                     }
                 } else {
                     self.commit_text();
                     self.push_undo();
                     let size = annot::text_size(self.weight) * self.k;
                     self.annots.push(Annot { shape: Shape::Text { at: (p.0, p.1 - size * 0.65), text: String::new() }, color: self.color, weight: self.weight, k: self.k, style: self.style });
-                    self.editing = Some(self.annots.len() - 1);
+                    self.begin_edit(self.annots.len() - 1, true);
                 }
             }
             Tool::Step => {
@@ -951,7 +984,10 @@ impl Editor {
                 let n = self.next_step();
                 self.annots.push(Annot { shape: Shape::Step { at: p, n }, color: self.color, weight: self.weight, k: self.k, style: self.style });
             }
-            Tool::Crop => self.drag = Some(Drag::Crop(p, p)),
+            Tool::Crop => {
+                let p = clamp_to(p, self.crop);
+                self.drag = Some(Drag::Crop(p, p));
+            }
             Tool::Blur => self.drag = Some(Drag::BlurRect(p, p)),
             Tool::Ocr => self.drag = Some(Drag::OcrRect(p, p)),
             t => {
@@ -1014,10 +1050,9 @@ impl Editor {
                 }
                 _ => {}
             },
-            Some(Drag::BlurRect(_, e)) | Some(Drag::Crop(_, e)) | Some(Drag::OcrRect(_, e)) => {
-                let b = self.base.bounds();
-                *e = (p.0.clamp(b.x as f32, b.right() as f32), p.1.clamp(b.y as f32, b.bottom() as f32));
-            }
+            // A new crop can only shrink the visible image.
+            Some(Drag::Crop(_, e)) => *e = clamp_to(p, self.crop),
+            Some(Drag::BlurRect(_, e)) | Some(Drag::OcrRect(_, e)) => *e = clamp_to(p, self.base.bounds()),
             Some(Drag::Move { idx, last, moved }) => {
                 if !*moved {
                     self.push_undo();
@@ -1062,7 +1097,7 @@ impl Editor {
             }
             Some(Drag::Crop(a, b)) => {
                 let r = Rect::from_points(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32)
-                    .intersect(&self.base.bounds());
+                    .intersect(&self.crop);
                 if r.w >= 4 && r.h >= 4 {
                     self.push_undo();
                     self.crop = r;
@@ -1140,7 +1175,7 @@ impl Editor {
                 b'Z' if shift => self.redo(hwnd),
                 b'Z' => self.undo(hwnd),
                 b'Y' => self.redo(hwnd),
-                b'P' => self.pin(hwnd),
+                b'P' => self.pin(),
                 b'T' => self.ocr(),
                 b'N' => crate::start_capture(),
                 b'0' => {
@@ -1249,28 +1284,51 @@ impl Editor {
     }
 
     fn on_char(&mut self, hwnd: HWND, ch: u32) {
-        let Some(i) = self.editing else { return };
-        let Some(Annot { shape: Shape::Text { text, .. }, .. }) = self.annots.get_mut(i) else { return };
-        match ch {
-            8 => {
-                text.pop();
+        if self.edit_text().is_none() {
+            return;
+        }
+        // Characters outside the BMP arrive as two UTF-16 halves.
+        let c = match ch {
+            0xD800..=0xDBFF => {
+                self.surrogate = Some(ch as u16);
+                return;
             }
-            13 => {
-                if win::shift() {
-                    text.push('\n');
-                } else {
-                    self.commit_text();
+            0xDC00..=0xDFFF => self.surrogate.take().and_then(|hi| char::decode_utf16([hi, ch as u16]).next()?.ok()),
+            _ => {
+                self.surrogate = None;
+                char::from_u32(ch)
+            }
+        };
+        // None = backspace.
+        let insert = match c {
+            Some('\u{8}') => None,
+            Some('\r') if !win::shift() => {
+                self.commit_text();
+                win::invalidate(hwnd);
+                return;
+            }
+            Some('\r') => Some('\n'),
+            Some(c) if !c.is_control() => Some(c),
+            _ => return,
+        };
+        if insert.is_none() && self.edit_text().is_some_and(|t| t.is_empty()) {
+            return;
+        }
+        self.text_changing();
+        if let Some(text) = self.edit_text() {
+            match insert {
+                Some(c) => text.push(c),
+                None => {
+                    text.pop();
                 }
             }
-            c if c >= 32 => {
-                if let Some(c) = char::from_u32(c) {
-                    text.push(c);
-                }
-            }
-            _ => {}
         }
         win::invalidate(hwnd);
     }
+}
+
+fn clamp_to(p: (f32, f32), r: Rect) -> (f32, f32) {
+    (p.0.clamp(r.x as f32, r.right() as f32), p.1.clamp(r.y as f32, r.bottom() as f32))
 }
 
 impl Handler for Editor {
@@ -1411,6 +1469,7 @@ pub fn open(img: Image, src: Option<Rect>) {
     let y = work.y + (work.h - h) / 2;
     let full = img.bounds();
     let ed = Editor {
+        transparent: img.has_transparency(),
         base: Rc::new(img),
         annots: vec![],
         crop: full,
@@ -1431,6 +1490,9 @@ pub fn open(img: Image, src: Option<Rect>) {
         drag: None,
         selected: None,
         editing: None,
+        edit_new: false,
+        edit_undo: false,
+        surrogate: None,
         flyout: Flyout::None,
         hover: None,
         mouse: (0, 0),

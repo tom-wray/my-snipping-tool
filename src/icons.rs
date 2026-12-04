@@ -1,7 +1,7 @@
 //! Line icons drawn with Direct2D in the Fluent style (thin strokes, rounded ends), so the app
 //! needs no icon font or image files and stays sharp at every scale.
 
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_RECT_F};
 
 use crate::gfx::{self, pt, Align, Painter};
 
@@ -72,7 +72,7 @@ pub fn draw(p: &Painter, icon: Icon, cx: f32, cy: f32, size: f32, c: D2D1_COLOR_
     let rrect = |l: f32, t: f32, r: f32, b: f32, rad: f32| {
         let (a, b2) = m(l, t);
         let (d, e) = m(r, b);
-        p.round_stroke(windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: a, top: b2, right: d, bottom: e }, rad * s, c, w);
+        p.round_stroke(D2D_RECT_F { left: a, top: b2, right: d, bottom: e }, rad * s, c, w);
     };
     match icon {
         Icon::Rect => rrect(2.0, 3.5, 14.0, 12.5, 1.5),

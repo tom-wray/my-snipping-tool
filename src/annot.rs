@@ -1,11 +1,10 @@
 //! Annotations drawn on top of a capture, in image pixel coordinates.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::mem::ManuallyDrop;
+use std::rc::{Rc, Weak};
 
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use std::mem::ManuallyDrop;
-
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS};
 
@@ -211,23 +210,27 @@ pub fn simplify(pts: &[P], eps: f32) -> Vec<P> {
     if pts.len() < 3 {
         return pts.to_vec();
     }
-    let (a, b) = (pts[0], pts[pts.len() - 1]);
-    let (mut idx, mut far) = (0, 0.0f32);
-    for (i, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
-        let d = dist_to_segment(*p, a, b);
-        if d > far {
-            far = d;
-            idx = i;
+    // Iterative, so a long winding stroke can't exhaust the stack.
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    let mut todo = vec![(0, pts.len() - 1)];
+    while let Some((s, e)) = todo.pop() {
+        let (mut idx, mut far) = (0, 0.0f32);
+        for i in s + 1..e {
+            let d = dist_to_segment(pts[i], pts[s], pts[e]);
+            if d > far {
+                far = d;
+                idx = i;
+            }
+        }
+        if far > eps {
+            keep[idx] = true;
+            todo.push((s, idx));
+            todo.push((idx, e));
         }
     }
-    if far <= eps {
-        return vec![a, b];
-    }
-    let mut left = simplify(&pts[..=idx], eps);
-    let right = simplify(&pts[idx..], eps);
-    left.pop();
-    left.extend(right);
-    left
+    pts.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
 }
 
 fn highlighter_w(weight: usize) -> f32 {
@@ -272,10 +275,11 @@ pub fn caret_pos(text: &str, size: f32) -> (f32, f32, f32) {
     }
 }
 
-/// Bitmaps for blur patches, cached per render target.
+/// Bitmaps for blur patches and magnifier views, cached per render target. Each entry keeps a
+/// `Weak` to its image so the address used as the key can't be reused by a newer image.
 #[derive(Default)]
 pub struct BitmapCache {
-    map: HashMap<usize, ID2D1Bitmap>,
+    map: HashMap<usize, (Weak<Image>, ID2D1Bitmap)>,
 }
 
 impl BitmapCache {
@@ -284,14 +288,17 @@ impl BitmapCache {
     }
     fn get(&mut self, p: &Painter, img: &Rc<Image>) -> Option<ID2D1Bitmap> {
         let key = Rc::as_ptr(img) as usize;
-        if let Some(b) = self.map.get(&key) {
+        if let Some((_, b)) = self.map.get(&key) {
             return Some(b.clone());
         }
         let b = gfx::bitmap(&p.rt, img).ok()?;
-        if self.map.len() > 64 {
-            self.map.clear();
+        if self.map.len() >= 64 {
+            self.map.retain(|_, (w, _)| w.strong_count() > 0);
+            if self.map.len() >= 64 {
+                self.map.clear();
+            }
         }
-        self.map.insert(key, b.clone());
+        self.map.insert(key, (Rc::downgrade(img), b.clone()));
         Some(b)
     }
 }
@@ -303,11 +310,12 @@ pub fn draw(p: &Painter, a: &Annot, cache: &mut BitmapCache) {
     unsafe {
         match &a.shape {
             Shape::Line(s, e) => {
-                let style = match a.style {
-                    1 => gfx::stroke_style(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, D2D1_DASH_STYLE_DASH),
-                    2 => gfx::stroke_style(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, D2D1_DASH_STYLE_DOT),
-                    _ => round.clone(),
+                let dash = match a.style {
+                    1 => D2D1_DASH_STYLE_DASH,
+                    2 => D2D1_DASH_STYLE_DOT,
+                    _ => D2D1_DASH_STYLE_SOLID,
                 };
+                let style = gfx::stroke_style(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, dash);
                 p.line_styled(s.0, s.1, e.0, e.1, c, w, &style);
             }
             Shape::Arrow(s, e) => match a.style {
@@ -468,22 +476,20 @@ fn draw_arrow(p: &Painter, s: P, e: P, c: D2D1_COLOR_F, w: f32, open: bool) {
     let base = (e.0 - ux * head, e.1 - uy * head);
     let left = (base.0 - uy * half, base.1 + ux * half);
     let right = (base.0 + uy * half, base.1 - ux * half);
-    // Shaft stops inside the head so the round cap doesn't poke through the tip.
     if open {
-        // A simple open chevron head.
         p.line_styled(s.0, s.1, e.0, e.1, c, w, &gfx::round_style());
         if let Some(g) = gfx::path(&[left, e, right], false, false) {
             p.geom_stroke(&g, c, w, Some(&gfx::round_style()));
         }
         return;
     }
+    // The shaft stops inside the head so its round cap doesn't poke through the tip.
     let shaft_end = (e.0 - ux * head * 0.8, e.1 - uy * head * 0.8);
     p.line_styled(s.0, s.1, shaft_end.0, shaft_end.1, c, w, &gfx::round_style());
     if let Some(g) = gfx::path(&[e, left, (e.0 - ux * head * 0.82, e.1 - uy * head * 0.82), right], true, true) {
         p.geom_fill(&g, c);
         p.geom_stroke(&g, c, (w * 0.5).max(1.0), Some(&gfx::round_style()));
     }
-    let _ = pt;
 }
 
 #[cfg(test)]

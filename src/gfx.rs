@@ -23,6 +23,7 @@ struct Factories {
     dw: IDWriteFactory,
     wic: IWICImagingFactory,
     formats: HashMap<(u32, i32, i32, bool), IDWriteTextFormat>,
+    strokes: HashMap<(i32, i32, i32), ID2D1StrokeStyle>,
 }
 
 thread_local! {
@@ -34,7 +35,7 @@ pub fn init() -> Result<()> {
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        F.with(|f| *f.borrow_mut() = Some(Factories { d2d, dw, wic, formats: HashMap::new() }));
+        F.with(|f| *f.borrow_mut() = Some(Factories { d2d, dw, wic, formats: HashMap::new(), strokes: HashMap::new() }));
     }
     Ok(())
 }
@@ -147,7 +148,9 @@ pub fn hwnd_target(hwnd: HWND, w: u32, h: u32) -> Result<ID2D1HwndRenderTarget> 
     }
 }
 
+/// Uploads `img`; an empty image gives a 1x1 transparent bitmap.
 pub fn bitmap(rt: &ID2D1RenderTarget, img: &Image) -> Result<ID2D1Bitmap> {
+    let empty = img.w <= 0 || img.h <= 0;
     unsafe {
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -157,17 +160,20 @@ pub fn bitmap(rt: &ID2D1RenderTarget, img: &Image) -> Result<ID2D1Bitmap> {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        rt.CreateBitmap(
-            D2D_SIZE_U { width: img.w.max(1) as u32, height: img.h.max(1) as u32 },
-            Some(img.px.as_ptr() as *const _),
-            img.stride() as u32,
-            &props,
-        )
+        if empty {
+            return rt.CreateBitmap(D2D_SIZE_U { width: 1, height: 1 }, Some([0u8; 4].as_ptr() as *const _), 4, &props);
+        }
+        rt.CreateBitmap(D2D_SIZE_U { width: img.w as u32, height: img.h as u32 }, Some(img.px.as_ptr() as *const _), img.stride() as u32, &props)
     }
 }
 
+/// A cached stroke style. Stroke styles belong to the factory, so they outlive render targets.
 pub fn stroke_style(cap: D2D1_CAP_STYLE, join: D2D1_LINE_JOIN, dash: D2D1_DASH_STYLE) -> ID2D1StrokeStyle {
-    unsafe {
+    let key = (cap.0, join.0, dash.0);
+    if let Some(s) = F.with(|f| f.borrow().as_ref().unwrap().strokes.get(&key).cloned()) {
+        return s;
+    }
+    let style = unsafe {
         d2d()
             .CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES {
@@ -182,14 +188,16 @@ pub fn stroke_style(cap: D2D1_CAP_STYLE, join: D2D1_LINE_JOIN, dash: D2D1_DASH_S
                 None,
             )
             .expect("stroke style")
-    }
+    };
+    F.with(|f| f.borrow_mut().as_mut().unwrap().strokes.insert(key, style.clone()));
+    style
 }
 
 pub fn round_style() -> ID2D1StrokeStyle {
     stroke_style(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, D2D1_DASH_STYLE_SOLID)
 }
 
-/// Builds a path geometry from points; `close` makes it a filled shape.
+/// Builds a path geometry from points; `close` joins the ends, `filled` makes it fillable.
 pub fn path(points: &[(f32, f32)], close: bool, filled: bool) -> Option<ID2D1PathGeometry> {
     if points.is_empty() {
         return None;

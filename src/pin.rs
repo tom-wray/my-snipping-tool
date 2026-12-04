@@ -1,7 +1,7 @@
 //! A capture pinned on top of other windows. Drag to move, scroll to zoom, Ctrl+scroll for
 //! transparency, double-click or Esc to close, right-click for more.
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -53,14 +53,17 @@ impl Pin {
             }
             p.stroke(gfx::inset(rf(0.0, 0.0, w as f32, h as f32), 0.5), rgba(0x808080, 0.6), 1.0);
             if rt.EndDraw(None, None).is_err() {
+                // Device lost: rebuild the target and bitmap on the next paint.
                 self.rt = None;
+                self.bmp = None;
+                win::invalidate(hwnd);
             }
         }
     }
 
     fn resize_to_zoom(&mut self, hwnd: HWND, anchor: POINT) {
         unsafe {
-            let mut r = windows::Win32::Foundation::RECT::default();
+            let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
             let ow = (r.right - r.left).max(1) as f32;
             let oh = (r.bottom - r.top).max(1) as f32;
@@ -71,10 +74,8 @@ impl Pin {
             let fy = (anchor.y - r.top) as f32 / oh;
             let nx = anchor.x as f32 - fx * nw;
             let ny = anchor.y as f32 - fy * nh;
+            // WM_SIZE resizes the render target to whatever size the window actually gets.
             let _ = SetWindowPos(hwnd, None, nx as i32, ny as i32, nw as i32, nh as i32, SWP_NOZORDER | SWP_NOACTIVATE);
-            if let Some(rt) = &self.rt {
-                let _ = rt.Resize(&D2D_SIZE_U { width: nw as u32, height: nh as u32 });
-            }
         }
         win::invalidate(hwnd);
     }
@@ -82,7 +83,7 @@ impl Pin {
     fn set_alpha(&mut self, hwnd: HWND, a: u8) {
         self.alpha = a.max(40);
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(hwnd, COLORREF(0), self.alpha, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), self.alpha, LWA_ALPHA);
         }
     }
 
@@ -156,6 +157,14 @@ impl Handler for Pin {
                     Some(LRESULT(0))
                 }
                 WM_ERASEBKGND => Some(LRESULT(1)),
+                WM_SIZE => {
+                    if let Some(rt) = &self.rt {
+                        let (w, h) = win::client_size(hwnd);
+                        let _ = rt.Resize(&D2D_SIZE_U { width: w.max(1) as u32, height: h.max(1) as u32 });
+                    }
+                    win::invalidate(hwnd);
+                    Some(LRESULT(0))
+                }
                 // The whole pin acts as a title bar, so it can be dragged anywhere.
                 WM_NCHITTEST => Some(LRESULT(HTCAPTION as isize)),
                 WM_NCLBUTTONDBLCLK => {

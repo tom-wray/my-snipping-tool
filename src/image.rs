@@ -11,11 +11,11 @@ pub struct Image {
 
 impl Image {
     pub fn new(w: i32, h: i32) -> Self {
-        Image { w, h, px: vec![0; (w.max(0) * h.max(0) * 4) as usize] }
+        Image { w, h, px: vec![0; w.max(0) as usize * h.max(0) as usize * 4] }
     }
 
     pub fn stride(&self) -> usize {
-        self.w as usize * 4
+        self.w.max(0) as usize * 4
     }
 
     pub fn bounds(&self) -> Rect {
@@ -102,21 +102,15 @@ impl Image {
                     xs.push(x0 + (fy - y0) / (y1 - y0) * (x1 - x0));
                 }
             }
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            xs.sort_by(f32::total_cmp);
             let row = y as usize * w * 4;
-            let mut inside_spans: Vec<(i32, i32)> = Vec::new();
-            for pair in xs.chunks(2) {
-                if pair.len() == 2 {
-                    inside_spans.push((pair[0].round() as i32, pair[1].round() as i32));
-                }
-            }
+            // Clear the gaps between the inside spans (pairs of crossings).
+            let spans = xs.chunks_exact(2).map(|p| (p[0].round() as i32, p[1].round() as i32));
             let mut x = 0i32;
-            for (a, b) in inside_spans.iter().copied().chain(std::iter::once((self.w, self.w))) {
+            for (a, b) in spans.chain(std::iter::once((self.w, self.w))) {
                 let a = a.clamp(0, self.w);
-                while x < a {
-                    let i = row + x as usize * 4;
-                    self.px[i..i + 4].fill(0);
-                    x += 1;
+                if x < a {
+                    self.px[row + x as usize * 4..row + a as usize * 4].fill(0);
                 }
                 x = x.max(b.clamp(0, self.w));
             }
