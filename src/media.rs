@@ -33,6 +33,9 @@ pub struct Info {
 /// Copies an RGB32 sample into an image. `stride` is the media type's row pitch (negative:
 /// bottom-up), used when the buffer has no 2D access.
 pub fn sample_image(sample: &IMFSample, w: i32, h: i32, stride: i32) -> Option<Image> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
     unsafe {
         // Prefer the frame's own buffer: it knows its row pitch. ConvertToContiguousBuffer can
         // return a plain buffer that doesn't.
@@ -58,7 +61,7 @@ pub fn sample_image(sample: &IMFSample, w: i32, h: i32, stride: i32) -> Option<I
             let mut pitch = stride.unsigned_abs() as usize;
             if pitch < row || pitch * h as usize > len as usize {
                 // The stride didn't fit this buffer; work it out from its size.
-                pitch = (len as usize / h.max(1) as usize).max(row);
+                pitch = (len as usize / h as usize).max(row);
             }
             if pitch * (h as usize - 1) + row <= len as usize {
                 for y in 0..h as usize {
@@ -73,6 +76,12 @@ pub fn sample_image(sample: &IMFSample, w: i32, h: i32, stride: i32) -> Option<I
         }
         Some(img)
     }
+}
+
+/// True when ReadSample's flags say the stream has nothing more to give (end or error).
+/// Without this check a reader that keeps returning no sample spins forever.
+pub fn stream_done(flags: u32) -> bool {
+    flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0
 }
 
 /// Sequential video frame reader with seeking.
@@ -145,11 +154,7 @@ impl Decoder {
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample: Option<IMFSample> = None;
-                if self.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
-                    self.eof = true;
-                    return None;
-                }
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                if self.reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() || stream_done(flags) {
                     self.eof = true;
                     return None;
                 }
@@ -161,15 +166,11 @@ impl Decoder {
                     }
                 }
                 let Some(sample) = sample else { continue };
-                let img = self.to_image(&sample)?;
+                let img = sample_image(&sample, self.info.w, self.info.h, self.stride)?;
                 self.pos = ts as f64 / 1e7;
                 return Some((self.pos, img));
             }
         }
-    }
-
-    fn to_image(&self, sample: &IMFSample) -> Option<Image> {
-        sample_image(sample, self.info.w, self.info.h, self.stride)
     }
 
     /// The frame showing at time `t` (seeks if needed, then decodes forward).
@@ -227,10 +228,7 @@ impl AudioReader {
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample: Option<IMFSample> = None;
-                if self.reader.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() {
-                    break;
-                }
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                if self.reader.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).is_err() || stream_done(flags) {
                     break;
                 }
                 let Some(sample) = sample else { continue };
@@ -241,12 +239,15 @@ impl AudioReader {
                     continue;
                 }
                 let data = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
-                // Seeking lands on a packet boundary; skip what comes before `start`.
+                // Seeking lands on a packet boundary: skip what comes before `start`, or pad with
+                // silence when the audio starts later than `start`, so it stays in sync.
                 let mut skip = 0usize;
                 if first {
                     let t = ts as f64 / 1e7;
                     if t < start {
                         skip = (((start - t) * 48_000.0) as usize * 2).min(data.len());
+                    } else if t > start {
+                        out.resize((((t - start) * 48_000.0).round() as usize * 2).min(want), 0.0);
                     }
                     first = false;
                 }
@@ -270,109 +271,132 @@ pub struct Mp4Writer {
 
 impl Mp4Writer {
     pub fn create(path: &Path, w: u32, h: u32, fps: u32, with_audio: bool) -> Result<Mp4Writer> {
-        unsafe {
-            let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 1)?;
-            let attrs = attrs.unwrap();
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            let writer = MFCreateSinkWriterFromURL(&util::hstr(&path.to_string_lossy()), None, &attrs)?;
-            let size = ((w as u64) << 32) | h as u64;
-            let rate = ((fps as u64) << 32) | 1;
-            let out = MFCreateMediaType()?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, (w as u64 * h as u64 * 5).clamp(1_500_000, 40_000_000) as u32)?;
-            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
-            out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-            let video = writer.AddStream(&out)?;
-            let input = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            input.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
-            input.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-            // Rows are exactly w*4 bytes and bottom-up (negative stride).
-            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-(w as i32 * 4)) as u32)?;
-            writer.SetInputMediaType(video, &input, None)?;
-            let audio = if with_audio {
-                let aout = MFCreateMediaType()?;
-                aout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                aout.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-                aout.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
-                aout.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                aout.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
-                let a = writer.AddStream(&aout)?;
-                let ain = MFCreateMediaType()?;
-                ain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                ain.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-                ain.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
-                ain.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                ain.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-                ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
-                writer.SetInputMediaType(a, &ain, None)?;
-                Some(a)
-            } else {
-                None
-            };
-            writer.BeginWriting()?;
-            Ok(Mp4Writer { writer, video, audio, w, h })
-        }
+        let writer = sink_writer(path)?;
+        let bitrate = (w as u64 * h as u64 * 5).clamp(1_500_000, 40_000_000) as u32;
+        let video = add_video_stream(&writer, w, h, fps, bitrate, None)?;
+        let audio = if with_audio { Some(add_audio_stream(&writer)?) } else { None };
+        unsafe { writer.BeginWriting()? };
+        Ok(Mp4Writer { writer, video, audio, w, h })
     }
 
     pub fn video(&self, img: &Image, time: f64, dur: f64) -> Result<()> {
-        unsafe {
-            let len = self.w * self.h * 4;
-            let buf = MFCreateMemoryBuffer(len)?;
-            let mut p: *mut u8 = std::ptr::null_mut();
-            buf.Lock(&mut p, None, None)?;
+        let row = self.w as usize * 4;
+        let h = self.h as usize;
+        write_sample(&self.writer, self.video, row * h, (time * 1e7) as i64, (dur * 1e7) as i64, |dst| {
             // RGB32 is bottom-up.
-            let row = self.w as usize * 4;
-            for y in 0..self.h as usize {
-                let src = &img.px[y * row..(y + 1) * row];
-                std::ptr::copy_nonoverlapping(src.as_ptr(), p.add((self.h as usize - 1 - y) * row), row);
+            for (y, src) in img.px.chunks_exact(row).take(h).enumerate() {
+                dst[(h - 1 - y) * row..(h - y) * row].copy_from_slice(src);
             }
-            buf.Unlock()?;
-            buf.SetCurrentLength(len)?;
-            let s = MFCreateSample()?;
-            s.AddBuffer(&buf)?;
-            s.SetSampleTime((time * 1e7) as i64)?;
-            s.SetSampleDuration((dur * 1e7) as i64)?;
-            self.writer.WriteSample(self.video, &s)
-        }
+        })
     }
 
     pub fn audio(&self, samples: &[f32], time: f64) -> Result<()> {
-        let Some(a) = self.audio else { return Ok(()) };
-        if samples.is_empty() {
-            return Ok(());
-        }
-        unsafe {
-            let len = (samples.len() * 2) as u32;
-            let buf = MFCreateMemoryBuffer(len)?;
-            let mut p: *mut u8 = std::ptr::null_mut();
-            buf.Lock(&mut p, None, None)?;
-            let out = std::slice::from_raw_parts_mut(p as *mut i16, samples.len());
-            for (o, s) in out.iter_mut().zip(samples) {
-                *o = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-            }
-            buf.Unlock()?;
-            buf.SetCurrentLength(len)?;
-            let s = MFCreateSample()?;
-            s.AddBuffer(&buf)?;
-            s.SetSampleTime((time * 1e7) as i64)?;
-            s.SetSampleDuration(((samples.len() / 2) as f64 / 48_000.0 * 1e7) as i64)?;
-            self.writer.WriteSample(a, &s)
+        match self.audio {
+            Some(a) => write_audio(&self.writer, a, samples, (time * 1e7) as i64),
+            None => Ok(()),
         }
     }
 
     pub fn finish(self) -> Result<()> {
         unsafe { self.writer.Finalize() }
     }
+}
+
+/// A sink writer for `path` that may use hardware encoders.
+pub fn sink_writer(path: &Path) -> Result<IMFSinkWriter> {
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.unwrap();
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        MFCreateSinkWriterFromURL(&util::hstr(&path.to_string_lossy()), None, &attrs)
+    }
+}
+
+/// Adds an H.264 stream fed with bottom-up RGB32 frames of exactly w*4 bytes per row.
+pub fn add_video_stream(writer: &IMFSinkWriter, w: u32, h: u32, fps: u32, bitrate: u32, keyframe_spacing: Option<u32>) -> Result<u32> {
+    unsafe {
+        let size = ((w as u64) << 32) | h as u64;
+        let rate = ((fps as u64) << 32) | 1;
+        let aspect = (1u64 << 32) | 1;
+        let out = MFCreateMediaType()?;
+        out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
+        out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+        out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
+        if let Some(k) = keyframe_spacing {
+            out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, k)?;
+        }
+        let stream = writer.AddStream(&out)?;
+        let input = MFCreateMediaType()?;
+        input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        input.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
+        input.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+        input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
+        // Negative stride: bottom-up rows.
+        input.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-(w as i32 * 4)) as u32)?;
+        writer.SetInputMediaType(stream, &input, None)?;
+        Ok(stream)
+    }
+}
+
+/// Adds an AAC stream (192 kbit/s) fed with 48 kHz stereo 16-bit PCM.
+pub fn add_audio_stream(writer: &IMFSinkWriter) -> Result<u32> {
+    unsafe {
+        let out = MFCreateMediaType()?;
+        out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+        out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+        out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+        let stream = writer.AddStream(&out)?;
+        let input = MFCreateMediaType()?;
+        input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        input.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+        input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+        input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
+        writer.SetInputMediaType(stream, &input, None)?;
+        Ok(stream)
+    }
+}
+
+/// Writes one sample of `len` bytes filled in by `fill`; times are in 100 ns units.
+pub fn write_sample(writer: &IMFSinkWriter, stream: u32, len: usize, time: i64, duration: i64, fill: impl FnOnce(&mut [u8])) -> Result<()> {
+    unsafe {
+        let buf = MFCreateMemoryBuffer(len as u32)?;
+        let mut p: *mut u8 = std::ptr::null_mut();
+        buf.Lock(&mut p, None, None)?;
+        fill(std::slice::from_raw_parts_mut(p, len));
+        buf.Unlock()?;
+        buf.SetCurrentLength(len as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buf)?;
+        sample.SetSampleTime(time)?;
+        sample.SetSampleDuration(duration)?;
+        writer.WriteSample(stream, &sample)
+    }
+}
+
+/// Writes interleaved 48 kHz stereo float samples as 16-bit PCM at `time` (100 ns units).
+pub fn write_audio(writer: &IMFSinkWriter, stream: u32, samples: &[f32], time: i64) -> Result<()> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let duration = (samples.len() / 2) as i64 * 10_000_000 / 48_000;
+    write_sample(writer, stream, samples.len() * 2, time, duration, |dst| {
+        for (o, s) in dst.chunks_exact_mut(2).zip(samples) {
+            o.copy_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        }
+    })
 }
 
 // ---- GIF ----------------------------------------------------------------------------------------

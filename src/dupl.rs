@@ -91,11 +91,8 @@ impl Dupl {
             if self.dup.is_none() {
                 // Lost earlier (display change, secure desktop); try to get it back.
                 self.dup = self.output.DuplicateOutput(&self.device).ok();
-                if self.dup.is_none() {
-                    return Ok(false);
-                }
             }
-            let dup = self.dup.as_ref().unwrap();
+            let Some(dup) = self.dup.as_ref() else { return Ok(false) };
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
             match dup.AcquireNextFrame(0, &mut info, &mut res) {
@@ -107,7 +104,8 @@ impl Dupl {
                 }
                 Err(_) => return Err(()),
             }
-            let copied = (|| {
+            // LastPresentTime 0: only the pointer moved, the desktop image is unchanged.
+            let copied = info.LastPresentTime != 0 && (|| {
                 let tex: ID3D11Texture2D = res.as_ref()?.cast().ok()?;
                 let l = self.local;
                 let b = D3D11_BOX { left: l.x as u32, top: l.y as u32, front: 0, right: l.right() as u32, bottom: l.bottom() as u32, back: 1 };
@@ -123,9 +121,10 @@ impl Dupl {
                 }
                 self.ctx.Unmap(&self.staging, 0);
                 Some(())
-            })();
+            })()
+            .is_some();
             let _ = dup.ReleaseFrame();
-            Ok(copied.is_some())
+            Ok(copied)
         }
     }
 }

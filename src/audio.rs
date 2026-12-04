@@ -75,11 +75,7 @@ impl Source {
             let rate = w.nSamplesPerSec;
             let tag = w.wFormatTag as u32;
             let float = tag == WAVE_FORMAT_IEEE_FLOAT
-                || (tag == WAVE_FORMAT_EXTENSIBLE && {
-                    let ext = &*(wf as *const WAVEFORMATEXTENSIBLE);
-                    let sub = ext.SubFormat;
-                    sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-                });
+                || (tag == WAVE_FORMAT_EXTENSIBLE && { (*(wf as *const WAVEFORMATEXTENSIBLE)).SubFormat } == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
             let fmt = match (float, w.wBitsPerSample) {
                 (true, 32) => Some(Fmt::F32),
                 (false, 16) => Some(Fmt::I16),
@@ -142,8 +138,8 @@ impl Source {
     /// Takes `n` stereo frames, padding with silence if the device delivered fewer (loopback
     /// sends nothing at all while the PC is silent).
     pub fn take(&mut self, n: usize, out: &mut [f32], gain: f32) {
-        // Stay in sync: never let more than half a second pile up.
-        let max = RATE as usize; // samples (0.5 s stereo)
+        // Stay in sync: never let more than half a second pile up (RATE samples = 0.5 s stereo).
+        let max = RATE as usize;
         if self.queue.len() > max + n * 2 {
             let extra = self.queue.len() - max;
             self.queue.drain(..extra & !1);

@@ -2,7 +2,7 @@
 //! Foundation and keeps the latest frame, cropped square and scaled, ready to be stamped into
 //! each recorded frame.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Media::MediaFoundation::*;
@@ -18,7 +18,7 @@ pub const FAILED: u8 = 3;
 pub struct Webcam {
     pub latest: Arc<Mutex<Option<Image>>>,
     /// STARTING, LIVE (frames arriving) or FAILED.
-    pub state: Arc<std::sync::atomic::AtomicU8>,
+    pub state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 }
 
@@ -27,7 +27,7 @@ impl Webcam {
     pub fn start(size: i32) -> Webcam {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(std::sync::atomic::AtomicU8::new(STARTING));
+        let state = Arc::new(AtomicU8::new(STARTING));
         let (l2, s2, st2) = (latest.clone(), stop.clone(), state.clone());
         std::thread::spawn(move || {
             unsafe {
@@ -52,15 +52,19 @@ impl Drop for Webcam {
     }
 }
 
-fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std::sync::atomic::AtomicU8) -> Result<(), String> {
+fn msg(e: windows::core::Error) -> String {
+    e.message().to_string()
+}
+
+fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &AtomicU8) -> Result<(), String> {
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1).map_err(|e| e.message().to_string())?;
+        MFCreateAttributes(&mut attrs, 1).map_err(msg)?;
         let attrs = attrs.unwrap();
-        attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID).map_err(|e| e.message().to_string())?;
+        attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID).map_err(msg)?;
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
-        MFEnumDeviceSources(&attrs, &mut list, &mut count).map_err(|e| e.message().to_string())?;
+        MFEnumDeviceSources(&attrs, &mut list, &mut count).map_err(msg)?;
         if count == 0 || list.is_null() {
             return Err("no webcam found".into());
         }
@@ -71,21 +75,29 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
         }
         CoTaskMemFree(Some(list as *const _));
         let source = source.ok_or("couldn't open the webcam")?;
+        // Shut the source down on every path, or the camera can stay on.
+        let r = read_frames(&source, size, latest, stop, state);
+        let _ = source.Shutdown();
+        r
+    }
+}
 
+fn read_frames(source: &IMFMediaSource, size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &AtomicU8) -> Result<(), String> {
+    unsafe {
         let mut rattrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut rattrs, 1).map_err(|e| e.message().to_string())?;
+        MFCreateAttributes(&mut rattrs, 1).map_err(msg)?;
         let rattrs = rattrs.unwrap();
-        rattrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).map_err(|e| e.message().to_string())?;
-        let reader = MFCreateSourceReaderFromMediaSource(&source, &rattrs).map_err(|e| e.message().to_string())?;
+        rattrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).map_err(msg)?;
+        let reader = MFCreateSourceReaderFromMediaSource(source, &rattrs).map_err(msg)?;
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let t = MFCreateMediaType().map_err(|e| e.message().to_string())?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message().to_string())?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.message().to_string())?;
-        reader.SetCurrentMediaType(stream, None, &t).map_err(|e| e.message().to_string())?;
+        let t = MFCreateMediaType().map_err(msg)?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(msg)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(msg)?;
+        reader.SetCurrentMediaType(stream, None, &t).map_err(msg)?;
         // Frame size and row pitch; the camera may change them after it starts.
         let format = || -> Result<(i32, i32, i32), String> {
-            let cur = reader.GetCurrentMediaType(stream).map_err(|e| e.message().to_string())?;
-            let fs = cur.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|e| e.message().to_string())?;
+            let cur = reader.GetCurrentMediaType(stream).map_err(msg)?;
+            let fs = cur.GetUINT64(&MF_MT_FRAME_SIZE).map_err(msg)?;
             let (w, h) = ((fs >> 32) as i32, (fs & 0xFFFF_FFFF) as i32);
             Ok((w, h, cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(w * 4)))
         };
@@ -95,7 +107,7 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
         while !stop.load(Ordering::Relaxed) {
             let mut flags = 0u32;
             let mut sample: Option<IMFSample> = None;
-            if reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).is_err() {
+            if reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).is_err() || crate::media::stream_done(flags) {
                 break;
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
@@ -104,15 +116,20 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
             let Some(sample) = sample else { continue };
             // Webcam buffers are often plain (not 2D) buffers, so this needs the stride.
             let Some(img) = crate::media::sample_image(&sample, w, h, stride) else { continue };
-            // Centre square, mirrored like a mirror (what people expect from a selfie view).
+            // Centre square, flipped horizontally (what people expect from a selfie view).
             let side = w.min(h);
-            let sq = img.crop(crate::util::Rect::new((w - side) / 2, (h - side) / 2, side, side));
+            let sq = img.crop(Rect::new((w - side) / 2, (h - side) / 2, side, side));
             let mut small = sq.resize(size, size);
-            for y in 0..size as usize {
-                let r = &mut small.px[y * size as usize * 4..(y + 1) * size as usize * 4];
-                let px: Vec<[u8; 4]> = r.chunks_exact(4).map(|c| [c[0], c[1], c[2], 255]).rev().collect();
-                for (i, p) in px.iter().enumerate() {
-                    r[i * 4..i * 4 + 4].copy_from_slice(p);
+            let n = size as usize;
+            for row in small.px.chunks_exact_mut(n * 4) {
+                for i in 0..n / 2 {
+                    let j = n - 1 - i;
+                    for k in 0..4 {
+                        row.swap(i * 4 + k, j * 4 + k);
+                    }
+                }
+                for p in row.chunks_exact_mut(4) {
+                    p[3] = 255;
                 }
             }
             if let Ok(mut l) = latest.lock() {
@@ -120,7 +137,6 @@ fn run(size: i32, latest: &Mutex<Option<Image>>, stop: &AtomicBool, state: &std:
             }
             state.store(LIVE, Ordering::Relaxed);
         }
-        let _ = source.Shutdown();
         Ok(())
     }
 }

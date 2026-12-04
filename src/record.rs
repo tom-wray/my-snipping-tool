@@ -6,8 +6,8 @@
 //! from the recording) shows the time and has pause and stop buttons.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::Result;
@@ -24,6 +24,7 @@ use crate::image::Image;
 use crate::audio;
 use crate::dupl;
 use crate::frame;
+use crate::media;
 use crate::icons::{self, Icon};
 use crate::gfx::{self, rf, Align, Painter};
 use crate::settings;
@@ -47,10 +48,10 @@ struct Shared {
     cam_on: AtomicBool,
     /// Webcam status (0 not started, then webcam::STARTING / LIVE / FAILED) and latest frame,
     /// for the on-screen preview.
-    cam_state: std::sync::atomic::AtomicU8,
-    cam_frame: Arc<std::sync::Mutex<Option<Image>>>,
+    cam_state: AtomicU8,
+    cam_frame: Arc<Mutex<Option<Image>>>,
     /// Current top-left of the recorded area (it moves when following a window).
-    area_pos: Arc<std::sync::Mutex<(i32, i32)>>,
+    area_pos: Arc<Mutex<(i32, i32)>>,
     /// Whether each audio device could be opened (set by the recording thread).
     sys_ok: AtomicBool,
     mic_ok: AtomicBool,
@@ -91,112 +92,29 @@ struct Encoder {
     writer: IMFSinkWriter,
     stream: u32,
     audio: u32,
-    w: u32,
-    h: u32,
+    len: usize,
 }
 
 impl Encoder {
     fn new(path: &std::path::Path, w: u32, h: u32, fps: u32) -> Result<Encoder> {
-        unsafe {
-            let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 2)?;
-            let attrs = attrs.unwrap();
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            let writer = MFCreateSinkWriterFromURL(&util::hstr(&path.to_string_lossy()), None, &attrs)?;
-
-            let size = ((w as u64) << 32) | h as u64;
-            let rate = ((fps as u64) << 32) | 1;
-            let aspect = (1u64 << 32) | 1;
-
-            let out = MFCreateMediaType()?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            // Screen content compresses well; roughly 4 bits per pixel per second.
-            let bitrate = ((w as u64 * h as u64 * 4).clamp(1_500_000, 40_000_000) * fps as u64 / 30) as u32;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
-            out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
-            // A keyframe every second keeps seeking quick in the video editor.
-            out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps)?;
-            let stream = writer.AddStream(&out)?;
-
-            let input = MFCreateMediaType()?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            input.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
-            input.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect)?;
-            // Rows are exactly w*4 bytes and bottom-up (negative stride).
-            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-(w as i32 * 4)) as u32)?;
-            writer.SetInputMediaType(stream, &input, None)?;
-
-            // Audio: 48 kHz stereo 16-bit PCM in, AAC 192 kbit/s out.
-            let aout = MFCreateMediaType()?;
-            aout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            aout.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-            aout.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
-            aout.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-            aout.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
-            let audio_stream = writer.AddStream(&aout)?;
-            let ain = MFCreateMediaType()?;
-            ain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            ain.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-            ain.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
-            ain.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-            ain.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio::RATE * 4)?;
-            writer.SetInputMediaType(audio_stream, &ain, None)?;
-
-            writer.BeginWriting()?;
-            Ok(Encoder { writer, stream, audio: audio_stream, w, h })
-        }
+        let writer = media::sink_writer(path)?;
+        // Screen content compresses well; roughly 4 bits per pixel per second at 30 fps.
+        let bitrate = ((w as u64 * h as u64 * 4).clamp(1_500_000, 40_000_000) * fps as u64 / 30) as u32;
+        // A keyframe every second keeps seeking quick in the video editor.
+        let stream = media::add_video_stream(&writer, w, h, fps, bitrate, Some(fps))?;
+        let audio = media::add_audio_stream(&writer)?;
+        unsafe { writer.BeginWriting()? };
+        Ok(Encoder { writer, stream, audio, len: w as usize * h as usize * 4 })
     }
 
     /// `bits` is a bottom-up 32-bit frame (the native RGB32 layout).
     fn write(&self, bits: &[u8], time: i64, duration: i64) -> Result<()> {
-        unsafe {
-            let len = self.w * self.h * 4;
-            let buf = MFCreateMemoryBuffer(len)?;
-            let mut p: *mut u8 = std::ptr::null_mut();
-            buf.Lock(&mut p, None, None)?;
-            std::ptr::copy_nonoverlapping(bits.as_ptr(), p, len as usize);
-            buf.Unlock()?;
-            buf.SetCurrentLength(len)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buf)?;
-            sample.SetSampleTime(time)?;
-            sample.SetSampleDuration(duration)?;
-            self.writer.WriteSample(self.stream, &sample)
-        }
+        media::write_sample(&self.writer, self.stream, self.len, time, duration, |dst| dst.copy_from_slice(&bits[..self.len]))
     }
 
-    /// Interleaved stereo float samples -> 16-bit PCM sample at `time` (100 ns units).
+    /// Interleaved stereo float samples at `time` (100 ns units).
     fn write_audio(&self, samples: &[f32], time: i64) -> Result<()> {
-        if samples.is_empty() {
-            return Ok(());
-        }
-        unsafe {
-            let len = (samples.len() * 2) as u32;
-            let buf = MFCreateMemoryBuffer(len)?;
-            let mut p: *mut u8 = std::ptr::null_mut();
-            buf.Lock(&mut p, None, None)?;
-            let out = std::slice::from_raw_parts_mut(p as *mut i16, samples.len());
-            for (o, s) in out.iter_mut().zip(samples) {
-                *o = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-            }
-            buf.Unlock()?;
-            buf.SetCurrentLength(len)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buf)?;
-            sample.SetSampleTime(time)?;
-            sample.SetSampleDuration((samples.len() / 2) as i64 * 10_000_000 / audio::RATE as i64)?;
-            self.writer.WriteSample(self.audio, &sample)
-        }
+        media::write_audio(&self.writer, self.audio, samples, time)
     }
 
     fn finish(self) -> Result<()> {
@@ -241,7 +159,17 @@ impl Grabber {
                 ..Default::default()
             };
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let dib = match CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(dib) if !bits.is_null() => dib,
+                r => {
+                    if let Ok(dib) = r {
+                        let _ = DeleteObject(dib.into());
+                    }
+                    let _ = DeleteDC(mem);
+                    ReleaseDC(None, screen);
+                    return None;
+                }
+            };
             let old = SelectObject(mem, dib.into());
             let dupl = dupl::Dupl::new(area);
             let mut clean = Vec::new();
@@ -348,10 +276,9 @@ impl Grabber {
                 self.draw_clicks();
             }
             if let Some(cam) = cam {
-                let bits = std::slice::from_raw_parts_mut(self.bits, (a.w * a.h * 4) as usize);
-                crate::webcam::stamp(bits, a.w, a.h, cam, self.scale);
+                crate::webcam::stamp(std::slice::from_raw_parts_mut(self.bits, len), a.w, a.h, cam, self.scale);
             }
-            std::slice::from_raw_parts(self.bits, (a.w * a.h * 4) as usize)
+            std::slice::from_raw_parts(self.bits, len)
         }
     }
 }
@@ -773,7 +700,6 @@ impl Handler for Bar {
     }
 }
 
-/// Starts recording `area` (virtual-desktop pixels).
 /// Starts recording `area` (virtual-desktop pixels); `window` is the window to follow, if any.
 pub fn start(area: Rect, window: isize) {
     // Taken first so an early return below stops it.
@@ -799,9 +725,9 @@ pub fn start(area: Rect, window: isize) {
         sys_on: AtomicBool::new(sys_on),
         mic_on: AtomicBool::new(mic_on),
         cam_on: AtomicBool::new(settings::get().webcam),
-        cam_state: std::sync::atomic::AtomicU8::new(0),
-        cam_frame: Arc::new(std::sync::Mutex::new(None)),
-        area_pos: Arc::new(std::sync::Mutex::new((area.x, area.y))),
+        cam_state: AtomicU8::new(0),
+        cam_frame: Arc::new(Mutex::new(None)),
+        area_pos: Arc::new(Mutex::new((area.x, area.y))),
         sys_ok: AtomicBool::new(true),
         mic_ok: AtomicBool::new(true),
         elapsed_ms: AtomicU64::new(0),
@@ -809,7 +735,8 @@ pub fn start(area: Rect, window: isize) {
     let frame = frame::show(area);
     let (w, h) = ((322.0 * s) as i32, (44.0 * s) as i32);
     let gap = (12.0 * s) as i32;
-    let x = (area.x + (area.w - w) / 2).clamp(mon.work.x + 8, mon.work.right() - w - 8);
+    // min/max rather than clamp, which panics if the work area is narrower than the bar.
+    let x = (area.x + (area.w - w) / 2).min(mon.work.right() - w - 8).max(mon.work.x + 8);
     let y = if area.bottom() + gap + h <= mon.work.bottom() {
         area.bottom() + gap
     } else if area.y - gap - h >= mon.work.y {
