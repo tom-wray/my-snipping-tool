@@ -13,6 +13,7 @@ use windows::Win32::UI::Shell::{
 use crate::util;
 
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Snip";
+pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe {
@@ -90,31 +91,36 @@ pub fn refresh_registration() {
     }
 }
 
-/// Copies this exe (and a settings.ini beside it) into the install folder and registers it.
+/// Copies this exe (and its settings) into the install folder and registers it.
 /// Returns the installed exe.
 pub fn install() -> Result<PathBuf, String> {
     let dir = install_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
     let target = installed_exe();
-    let src = util::exe_path();
-    // An older installed copy may be running from an earlier session; it can't be overwritten
-    // while running, but it can be renamed out of the way.
-    if target.exists() {
-        let old = dir.join("Snip.old.exe");
+    // An older installed copy may still be running; it can't be overwritten, but it can be
+    // renamed out of the way (and is put back if the copy fails).
+    let old = dir.join("Snip.old.exe");
+    let moved = target.exists() && {
         let _ = std::fs::remove_file(&old);
-        let _ = std::fs::rename(&target, &old);
+        std::fs::rename(&target, &old).is_ok()
+    };
+    if let Err(e) = std::fs::copy(util::exe_path(), &target) {
+        if moved {
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::rename(&old, &target);
+        }
+        return Err(format!("Couldn't copy Snip to {}: {e}", dir.display()));
     }
-    std::fs::copy(&src, &target).map_err(|e| format!("Couldn't copy Snip to {}: {e}", dir.display()))?;
-    let here_ini = util::exe_dir().join("settings.ini");
+    // The settings may be beside this exe or, for a read-only folder, in %APPDATA%.
+    let here_ini = crate::settings::path();
     let there_ini = dir.join("settings.ini");
     if here_ini.exists() && !there_ini.exists() {
         let _ = std::fs::copy(&here_ini, &there_ini);
     }
     register(&target);
     // Point "Start with Windows" at the installed copy.
-    let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    if util::reg_get_string(run, "Snip").is_some() {
-        util::reg_set_string(run, "Snip", &format!("\"{}\"", target.display()));
+    if util::reg_get_string(RUN_KEY, "Snip").is_some() {
+        util::reg_set_string(RUN_KEY, "Snip", &format!("\"{}\"", target.display()));
     }
     Ok(target)
 }
@@ -125,8 +131,8 @@ pub fn unregister() {
         let _ = std::fs::remove_file(lnk);
     }
     util::reg_delete_tree(UNINSTALL_KEY);
-    util::reg_delete_value("Software\\Microsoft\\Windows\\CurrentVersion\\Run", "Snip");
-    util::reg_delete_tree("Software\\Snip");
+    util::reg_delete_value(RUN_KEY, "Snip");
+    util::reg_delete_tree(util::SNIP_KEY);
 }
 
 /// Deletes the install folder a couple of seconds after this process exits (a running exe
@@ -138,6 +144,7 @@ pub fn delete_folder_after_exit() {
     if !dir.exists() {
         return;
     }
-    let cmd = format!("timeout /t 2 /nobreak >nul & rmdir /s /q \"{}\"", dir.display());
+    // `timeout` exits at once without console input (this cmd has none), so wait with ping.
+    let cmd = format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display());
     let _ = std::process::Command::new("cmd.exe").raw_arg("/c").raw_arg(&cmd).creation_flags(CREATE_NO_WINDOW).spawn();
 }

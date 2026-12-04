@@ -1,7 +1,7 @@
 //! Settings kept in `settings.ini` next to the exe, so the app stays portable.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 use crate::util;
 
@@ -83,29 +83,37 @@ impl Default for Settings {
     }
 }
 
-thread_local! {
-    static CURRENT: RefCell<Settings> = RefCell::new(Settings::default());
-}
+// Shared by all threads: the recorder and other workers read settings too.
+static CURRENT: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
 
 pub fn get() -> Settings {
-    CURRENT.with(|c| c.borrow().clone())
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_current(s: Settings) {
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
 /// The ini path: beside the exe when that folder is writable, otherwise `%APPDATA%\Snip`.
+/// Worked out once, since the log asks for it on every line.
 pub fn path() -> PathBuf {
-    let beside = util::exe_dir().join("settings.ini");
-    if beside.exists() {
-        return beside;
-    }
-    let probe = util::exe_dir().join(".snip-write-test");
-    if std::fs::write(&probe, b"").is_ok() {
-        let _ = std::fs::remove_file(&probe);
-        return beside;
-    }
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(util::exe_dir);
-    let dir = base.join("Snip");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join("settings.ini")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let beside = util::exe_dir().join("settings.ini");
+        if beside.exists() {
+            return beside;
+        }
+        let probe = util::exe_dir().join(".snip-write-test");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return beside;
+        }
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(util::exe_dir);
+        let dir = base.join("Snip");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("settings.ini")
+    })
+    .clone()
 }
 
 /// Folder holding capture history, next to the settings file.
@@ -117,82 +125,96 @@ fn parse_bool(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-pub fn load() {
-    let p = path();
+/// Reads settings.ini text; unknown keys are ignored and missing ones keep their defaults.
+fn parse(text: &str) -> Settings {
     let mut s = Settings::default();
-    match std::fs::read_to_string(&p) {
-        Ok(text) => {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
-                    continue;
-                }
-                let Some((k, v)) = line.split_once('=') else { continue };
-                let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-                match k.as_str() {
-                    "region" => s.hk_region = v.into(),
-                    "screen" => s.hk_screen = v.into(),
-                    "window" => s.hk_window = v.into(),
-                    "text" => s.hk_ocr = v.into(),
-                    "color_picker" => s.hk_color = v.into(),
-                    "scrolling" => s.hk_scroll = v.into(),
-                    "record" => s.hk_record = v.into(),
-                    "video_folder" => {
-                        if !v.is_empty() {
-                            s.video_dir = PathBuf::from(v)
-                        }
-                    }
-                    "video_fps" => s.video_fps = v.parse().unwrap_or(30).clamp(10, 60),
-                    "edit_after_record" => s.edit_after_record = parse_bool(v),
-                    "after_capture" => {
-                        s.after_capture = if v.eq_ignore_ascii_case("clipboard") {
-                            AfterCapture::Clipboard
-                        } else {
-                            AfterCapture::Editor
-                        }
-                    }
-                    "copy_on_capture" => s.copy_on_capture = parse_bool(v),
-                    "close_editor_on_copy" => s.close_editor_on_copy = parse_bool(v),
-                    "save_folder" => {
-                        if !v.is_empty() {
-                            s.save_dir = PathBuf::from(v)
-                        }
-                    }
-                    "format" => {
-                        let f = v.to_ascii_lowercase();
-                        s.format = if f == "jpg" || f == "jpeg" { "jpg".into() } else { "png".into() };
-                    }
-                    "jpg_quality" => s.jpg_quality = v.parse().unwrap_or(92).clamp(10, 100),
-                    "history" => s.history = parse_bool(v),
-                    "history_max" => s.history_max = v.parse().unwrap_or(100),
-                    "theme" => {
-                        s.theme = match v.to_ascii_lowercase().as_str() {
-                            "dark" => ThemePref::Dark,
-                            "light" => ThemePref::Light,
-                            _ => ThemePref::System,
-                        }
-                    }
-                    "magnifier" => s.magnifier = parse_bool(v),
-                    "adjust_selection" => s.adjust_selection = parse_bool(v),
-                    "click_highlights" => s.click_highlights = parse_bool(v),
-                    "follow_window" => s.follow_window = parse_bool(v),
-                    "webcam" => s.webcam = parse_bool(v),
-                    "record_countdown" => s.record_countdown = parse_bool(v),
-                    _ => {}
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        match k.as_str() {
+            "region" => s.hk_region = v.into(),
+            "screen" => s.hk_screen = v.into(),
+            "window" => s.hk_window = v.into(),
+            "text" => s.hk_ocr = v.into(),
+            "color_picker" => s.hk_color = v.into(),
+            "scrolling" => s.hk_scroll = v.into(),
+            "record" => s.hk_record = v.into(),
+            "video_folder" => {
+                if !v.is_empty() {
+                    s.video_dir = PathBuf::from(v)
                 }
             }
-        }
-        Err(_) => {
-            let _ = std::fs::write(&p, render(&s));
+            "video_fps" => s.video_fps = v.parse().unwrap_or(30).clamp(10, 60),
+            "edit_after_record" => s.edit_after_record = parse_bool(v),
+            "after_capture" => {
+                s.after_capture = if v.eq_ignore_ascii_case("clipboard") {
+                    AfterCapture::Clipboard
+                } else {
+                    AfterCapture::Editor
+                }
+            }
+            "copy_on_capture" => s.copy_on_capture = parse_bool(v),
+            "close_editor_on_copy" => s.close_editor_on_copy = parse_bool(v),
+            "save_folder" => {
+                if !v.is_empty() {
+                    s.save_dir = PathBuf::from(v)
+                }
+            }
+            "format" => {
+                let f = v.to_ascii_lowercase();
+                s.format = if f == "jpg" || f == "jpeg" { "jpg".into() } else { "png".into() };
+            }
+            "jpg_quality" => s.jpg_quality = v.parse::<u32>().map_or(92, |q| q.clamp(10, 100) as u8),
+            "history" => s.history = parse_bool(v),
+            "history_max" => s.history_max = v.parse().unwrap_or(100),
+            "theme" => {
+                s.theme = match v.to_ascii_lowercase().as_str() {
+                    "dark" => ThemePref::Dark,
+                    "light" => ThemePref::Light,
+                    _ => ThemePref::System,
+                }
+            }
+            "magnifier" => s.magnifier = parse_bool(v),
+            "adjust_selection" => s.adjust_selection = parse_bool(v),
+            "click_highlights" => s.click_highlights = parse_bool(v),
+            "follow_window" => s.follow_window = parse_bool(v),
+            "webcam" => s.webcam = parse_bool(v),
+            "record_countdown" => s.record_countdown = parse_bool(v),
+            _ => {}
         }
     }
-    CURRENT.with(|c| *c.borrow_mut() = s);
+    s
+}
+
+pub fn load() {
+    let p = path();
+    let s = match std::fs::read(&p) {
+        // Lossy, so a file saved in another encoding by a text editor is still read rather
+        // than replaced with defaults.
+        Ok(bytes) => parse(&String::from_utf8_lossy(&bytes)),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let _ = std::fs::write(&p, render(&Settings::default()));
+            } else {
+                warn!("couldn't read {}: {e}", p.display());
+            }
+            Settings::default()
+        }
+    };
+    set_current(s);
 }
 
 /// Writes the settings file and makes `s` current.
 pub fn save(s: &Settings) {
-    let _ = std::fs::write(path(), render(s));
-    CURRENT.with(|c| *c.borrow_mut() = s.clone());
+    let p = path();
+    if let Err(e) = std::fs::write(&p, render(s)) {
+        warn!("couldn't save {}: {e}", p.display());
+    }
+    set_current(s.clone());
 }
 
 fn render(s: &Settings) -> String {
@@ -275,4 +297,40 @@ theme = {}\r\n",
             ThemePref::Light => "light",
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_round_trips() {
+        let s = Settings {
+            hk_region: "Ctrl+Alt+F5".into(),
+            hk_screen: String::new(),
+            hk_record: "Win+R".into(),
+            after_capture: AfterCapture::Clipboard,
+            copy_on_capture: false,
+            close_editor_on_copy: false,
+            save_dir: PathBuf::from("D:\\My Shots"),
+            format: "jpg".into(),
+            jpg_quality: 55,
+            history: false,
+            history_max: 7,
+            theme: ThemePref::Light,
+            magnifier: false,
+            video_dir: PathBuf::from("E:\\Videos"),
+            video_fps: 60,
+            edit_after_record: false,
+            adjust_selection: true,
+            click_highlights: false,
+            follow_window: false,
+            webcam: true,
+            record_countdown: false,
+            ..Settings::default()
+        };
+        let text = render(&s);
+        assert_eq!(render(&parse(&text)), text);
+        assert_eq!(parse(&format!("\u{feff}{text}")).hk_region, "Ctrl+Alt+F5");
+    }
 }

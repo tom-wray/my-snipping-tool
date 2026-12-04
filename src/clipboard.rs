@@ -38,14 +38,16 @@ fn open(owner: HWND) -> bool {
     false
 }
 
-fn put(format: u32, bytes: &[u8]) {
-    if let Some(h) = global_from(bytes) {
-        unsafe {
-            if SetClipboardData(format, Some(HANDLE(h.0))).is_err() {
-                let _ = GlobalFree(Some(h));
-            }
+/// Must be called with the clipboard open. On success the clipboard owns the memory.
+fn put(format: u32, bytes: &[u8]) -> bool {
+    let Some(h) = global_from(bytes) else { return false };
+    unsafe {
+        if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
+            return true;
         }
+        let _ = GlobalFree(Some(h));
     }
+    false
 }
 
 /// A packed DIB (header + bottom-up 32-bit rows), the format every Windows app can paste.
@@ -57,7 +59,7 @@ fn dib_bytes(img: &Image) -> Vec<u8> {
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        biSizeImage: (img.w * img.h * 4) as u32,
+        biSizeImage: (img.stride() * img.h as usize) as u32,
         ..Default::default()
     };
     let mut out = Vec::with_capacity(std::mem::size_of::<BITMAPINFOHEADER>() + img.px.len());
@@ -72,6 +74,7 @@ fn dib_bytes(img: &Image) -> Vec<u8> {
     out
 }
 
+/// Returns false if the clipboard couldn't be opened or the image couldn't be placed on it.
 pub fn set_image(owner: HWND, img: &Image) -> bool {
     let dib = dib_bytes(img);
     // Browsers, Office and chat apps read the "PNG" format and keep transparency with it.
@@ -81,26 +84,25 @@ pub fn set_image(owner: HWND, img: &Image) -> bool {
     }
     unsafe {
         let _ = EmptyClipboard();
-        put(CF_DIB, &dib);
+        let ok = put(CF_DIB, &dib);
         if let Some(png) = png {
-            let f = RegisterClipboardFormatW(&util::hstr("PNG"));
-            put(f, &png);
+            put(RegisterClipboardFormatW(&util::hstr("PNG")), &png);
         }
         let _ = CloseClipboard();
+        ok
     }
-    true
 }
 
 pub fn set_text(owner: HWND, text: &str) -> bool {
     let w = util::wide(text);
-    let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) };
+    let bytes: Vec<u8> = w.iter().flat_map(|c| c.to_le_bytes()).collect();
     if !open(owner) {
         return false;
     }
     unsafe {
         let _ = EmptyClipboard();
-        put(CF_UNICODETEXT, bytes);
+        let ok = put(CF_UNICODETEXT, &bytes);
         let _ = CloseClipboard();
+        ok
     }
-    true
 }

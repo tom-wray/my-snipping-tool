@@ -55,7 +55,7 @@ use crate::image::Image;
 use crate::overlay::{Mode, Purpose, Selection};
 use crate::settings::AfterCapture;
 use crate::toast::Badge;
-use crate::util::Rect;
+use crate::util::{Rect, SNIP_KEY};
 use crate::win::Handler;
 
 const APP_CLASS: &str = "SnipApp";
@@ -93,9 +93,11 @@ const CMD_SHORTCUTS: usize = 43;
 const CMD_EXIT: usize = 40;
 const CMD_RECENT: usize = 100; // +index
 
+/// Commands that can have a global hotkey; the hotkey id is the command.
+const HOTKEY_CMDS: [usize; 7] = [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL, CMD_RECORD];
+
 const TIMER_UPDATE: usize = 2;
 const DAY_MS: u32 = 24 * 60 * 60 * 1000;
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
 static MUTEX: AtomicIsize = AtomicIsize::new(0);
@@ -189,11 +191,23 @@ fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     key.map(|k| (mods, k))
 }
 
-/// (Re)registers all hotkeys. Returns the ones that could not be registered.
+/// The hotkey setting for each of `HOTKEY_CMDS`.
+fn hotkey_combos(s: &settings::Settings) -> [(usize, &String); 7] {
+    [
+        (CMD_REGION, &s.hk_region),
+        (CMD_SCREEN, &s.hk_screen),
+        (CMD_WINDOW, &s.hk_window),
+        (CMD_TEXT, &s.hk_ocr),
+        (CMD_COLOR, &s.hk_color),
+        (CMD_SCROLL, &s.hk_scroll),
+        (CMD_RECORD, &s.hk_record),
+    ]
+}
+
 /// Lets the settings window record key combinations without Snip reacting to them.
 pub(crate) fn suspend_hotkeys() {
     let hwnd = app_hwnd();
-    for id in [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL, CMD_RECORD] {
+    for id in HOTKEY_CMDS {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id as i32);
         }
@@ -215,18 +229,11 @@ pub(crate) fn reregister_hotkeys(quiet: bool) {
     }
 }
 
+/// (Re)registers all hotkeys. Returns the ones that could not be registered.
 fn register_hotkeys(hwnd: HWND) -> Vec<String> {
     let s = settings::get();
     let mut failed = vec![];
-    for (id, combo) in [
-        (CMD_REGION, &s.hk_region),
-        (CMD_SCREEN, &s.hk_screen),
-        (CMD_WINDOW, &s.hk_window),
-        (CMD_TEXT, &s.hk_ocr),
-        (CMD_COLOR, &s.hk_color),
-        (CMD_SCROLL, &s.hk_scroll),
-        (CMD_RECORD, &s.hk_record),
-    ] {
+    for (id, combo) in hotkey_combos(&s) {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id as i32);
         }
@@ -262,7 +269,6 @@ fn warn_hotkeys(failed: &[String]) {
 
 const KEYBOARD_KEY: &str = "Control Panel\\Keyboard";
 const PRTSC_VALUE: &str = "PrintScreenKeyForSnippingEnabled";
-const SNIP_KEY: &str = "Software\\Snip";
 
 pub(crate) fn prtsc_opens_snipping_tool() -> bool {
     // Missing means the Windows 11 default, which is on.
@@ -286,12 +292,14 @@ fn set_prtsc_for_snipping_tool(on: bool) {
     }
 }
 
+fn take_over_prtsc() {
+    set_prtsc_for_snipping_tool(false);
+    toast::show("Print Screen now opens Snip", "If it still opens Snipping Tool, sign out and back in once", Badge::Check, None);
+}
+
 fn uses_prtsc() -> bool {
     let s = settings::get();
-    [&s.hk_region, &s.hk_screen, &s.hk_window, &s.hk_ocr, &s.hk_color, &s.hk_scroll, &s.hk_record]
-        .iter()
-        .filter_map(|h| parse_hotkey(h))
-        .any(|(_, vk)| vk == VK_SNAPSHOT.0 as u32)
+    hotkey_combos(&s).iter().filter_map(|(_, h)| parse_hotkey(h)).any(|(_, vk)| vk == VK_SNAPSHOT.0 as u32)
 }
 
 /// Once, on first run: offer to stop Print Screen opening the Snipping Tool.
@@ -306,20 +314,19 @@ fn offer_prtsc_takeover() {
                You can switch it back any time from Snip's tray menu.";
     let r = unsafe { MessageBoxW(None, &util::hstr(msg), &util::hstr("Snip"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
     if r == IDYES {
-        set_prtsc_for_snipping_tool(false);
-        toast::show("Print Screen now opens Snip", "If it still opens Snipping Tool, sign out and back in once", Badge::Check, None);
+        take_over_prtsc();
     }
 }
 
 pub(crate) fn startup_enabled() -> bool {
-    util::reg_get_string(RUN_KEY, "Snip").is_some()
+    util::reg_get_string(install::RUN_KEY, "Snip").is_some()
 }
 
 fn toggle_startup() {
     if startup_enabled() {
-        util::reg_delete_value(RUN_KEY, "Snip");
+        util::reg_delete_value(install::RUN_KEY, "Snip");
     } else {
-        util::reg_set_string(RUN_KEY, "Snip", &format!("\"{}\"", util::exe_path().display()));
+        util::reg_set_string(install::RUN_KEY, "Snip", &format!("\"{}\"", util::exe_path().display()));
     }
 }
 
@@ -362,21 +369,32 @@ fn finish_capture(img: Image, rect: Option<Rect>, flip: bool) {
     let s = settings::get();
     save::add_to_history(img.clone());
     let just_copy = (s.after_capture == AfterCapture::Clipboard) != flip;
-    if s.copy_on_capture || just_copy {
-        clipboard::set_image(app_hwnd(), &img);
-    }
+    let copied = (s.copy_on_capture || just_copy) && clipboard::set_image(app_hwnd(), &img);
     if just_copy {
-        toast::show("Copied to clipboard", "", Badge::Check, None);
+        if copied {
+            toast::show("Copied to clipboard", "", Badge::Check, None);
+        } else {
+            copy_failed();
+        }
     } else {
         editor::open(img, rect);
     }
 }
 
+/// Another app can keep the clipboard open longer than `clipboard` waits for it.
+fn copy_failed() {
+    warn!("couldn't copy to the clipboard");
+    toast::show("Couldn't copy to the clipboard", "", Badge::Info, None);
+}
+
 pub fn on_color(c: u32) {
     let hex = format!("#{c:06X}");
-    clipboard::set_text(app_hwnd(), &hex);
     let rgb = format!("rgb({}, {}, {})", (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
-    toast::show(&format!("{hex} copied"), &rgb, Badge::Color(c), None);
+    if clipboard::set_text(app_hwnd(), &hex) {
+        toast::show(&format!("{hex} copied"), &rgb, Badge::Color(c), None);
+    } else {
+        copy_failed();
+    }
 }
 
 /// Called from the OCR thread; hands the text to the UI thread.
@@ -402,14 +420,9 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
                 overlay::start(Purpose::Record, Mode::Region);
             }
         }
-        CMD_DELAY3 | CMD_DELAY5 | CMD_DELAY10 => {
-            let secs = match cmd {
-                CMD_DELAY3 => 3,
-                CMD_DELAY5 => 5,
-                _ => 10,
-            };
-            start_delayed(secs, Purpose::Capture);
-        }
+        CMD_DELAY3 => start_delayed(3, Purpose::Capture),
+        CMD_DELAY5 => start_delayed(5, Purpose::Capture),
+        CMD_DELAY10 => start_delayed(10, Purpose::Capture),
         CMD_OPEN_FOLDER => {
             let dir = settings::get().save_dir;
             let _ = std::fs::create_dir_all(&dir);
@@ -451,11 +464,10 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
         CMD_OPEN_LOG => util::shell_open(&log::path().to_string_lossy()),
         CMD_SHORTCUTS => welcome::show(),
         CMD_PRTSC => {
-            let take = prtsc_opens_snipping_tool();
-            set_prtsc_for_snipping_tool(!take);
-            if take {
-                toast::show("Print Screen now opens Snip", "If it still opens Snipping Tool, sign out and back in once", Badge::Check, None);
+            if prtsc_opens_snipping_tool() {
+                take_over_prtsc();
             } else {
+                set_prtsc_for_snipping_tool(true);
                 toast::show("Print Screen opens Snipping Tool again", "", Badge::Info, None);
             }
         }
@@ -472,7 +484,6 @@ fn run_command(hwnd: HWND, cmd: usize, app: &mut App) {
         _ => {}
     }
 }
-
 
 fn open_image_dialog(hwnd: HWND) {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
@@ -504,22 +515,12 @@ pub(crate) fn auto_update_enabled() -> bool {
     util::reg_get_dword(SNIP_KEY, "AutoUpdate") == Some(1)
 }
 
-/// Hands over to another copy of Snip: frees the single-instance lock, the hotkeys and the tray
-/// icon, starts `exe` and exits.
-fn relaunch(exe: &std::path::Path, arg: &str) -> ! {
+/// Hands over to another copy of Snip: starts `exe`, then frees the hotkeys, the tray icon and
+/// the single-instance lock (which `exe` waits for) and exits. If `exe` can't be started, says
+/// so and returns with this copy still running.
+fn relaunch(exe: &std::path::Path, arg: &str) {
     unsafe {
-        let hwnd = app_hwnd();
-        if !hwnd.0.is_null() {
-            for id in [CMD_REGION, CMD_SCREEN, CMD_WINDOW, CMD_TEXT, CMD_COLOR, CMD_SCROLL, CMD_RECORD] {
-                let _ = UnregisterHotKey(Some(hwnd), id as i32);
-            }
-            remove_tray(hwnd);
-        }
-        let m = MUTEX.swap(0, Ordering::Relaxed);
-        if m != 0 {
-            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(m as *mut _));
-        }
-        windows::Win32::UI::Shell::ShellExecuteW(
+        let r = windows::Win32::UI::Shell::ShellExecuteW(
             None,
             &util::hstr("open"),
             &util::hstr(&exe.to_string_lossy()),
@@ -527,6 +528,22 @@ fn relaunch(exe: &std::path::Path, arg: &str) -> ! {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+        // ShellExecute returns a value above 32 on success.
+        if r.0 as isize <= 32 {
+            warn!("couldn't start {} (error {})", exe.display(), r.0 as isize);
+            let msg = format!("Snip couldn't start {}.", exe.display());
+            MessageBoxW(None, &util::hstr(&msg), &util::hstr("Snip"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        let hwnd = app_hwnd();
+        if !hwnd.0.is_null() {
+            suspend_hotkeys();
+            remove_tray(hwnd);
+        }
+        let m = MUTEX.swap(0, Ordering::Relaxed);
+        if m != 0 {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(m as *mut _));
+        }
     }
     std::process::exit(0);
 }
@@ -725,11 +742,7 @@ impl Handler for App {
     fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         unsafe {
             match msg {
-                WM_HOTKEY => {
-                    run_command(hwnd, wp.0, self);
-                    Some(LRESULT(0))
-                }
-                WM_REMOTE => {
+                WM_HOTKEY | WM_REMOTE => {
                     run_command(hwnd, wp.0, self);
                     Some(LRESULT(0))
                 }
@@ -768,10 +781,13 @@ impl Handler for App {
                     let text = *Box::from_raw(lp.0 as *mut Option<String>);
                     match text {
                         Some(t) if !t.trim().is_empty() => {
-                            clipboard::set_text(hwnd, &t);
                             let lines = t.lines().count();
                             let first: String = t.lines().next().unwrap_or("").chars().take(48).collect();
-                            toast::show(&format!("Text copied ({} line{})", lines, if lines == 1 { "" } else { "s" }), &first, Badge::Check, None);
+                            if clipboard::set_text(hwnd, &t) {
+                                toast::show(&format!("Text copied ({} line{})", lines, if lines == 1 { "" } else { "s" }), &first, Badge::Check, None);
+                            } else {
+                                copy_failed();
+                            }
                         }
                         Some(_) => toast::show("No text found", "", Badge::Info, None),
                         None => toast::show("Couldn't read text", "Windows OCR isn't available for your language", Badge::Info, None),

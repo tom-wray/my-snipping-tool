@@ -151,7 +151,7 @@ pub fn old_path() -> PathBuf {
 /// Downloads and verifies the new exe next to the running one. Returns its path.
 pub fn download(r: &Release) -> Result<PathBuf> {
     let exe = get(&r.exe_url, "application/octet-stream")?;
-    if exe.len() < 100 * 1024 || &exe[..2] != b"MZ" {
+    if exe.len() < 100 * 1024 || !exe.starts_with(b"MZ") {
         return Err(err("the download isn't a Windows program"));
     }
     if let Some(sha_url) = &r.sha_url {

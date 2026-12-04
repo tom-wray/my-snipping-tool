@@ -17,6 +17,9 @@ pub trait Handler: 'static {
     fn msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>;
 }
 
+/// Per-window state. `depth` counts handler calls in progress for this window (a handler can
+/// cause nested messages, e.g. by calling DestroyWindow); the state is dropped only once the
+/// window is gone and the outermost call has returned.
 struct Slot<T> {
     state: T,
     depth: u32,
@@ -55,19 +58,9 @@ unsafe extern "system" fn wndproc<T: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         if msg == WM_NCDESTROY {
+            // The last message: later (nested) ones go straight to DefWindowProc.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let r = {
-                (*ptr).depth += 1;
-                let r = (*ptr).state.msg(hwnd, msg, wp, lp);
-                (*ptr).depth -= 1;
-                r
-            };
-            if (*ptr).depth == 0 {
-                drop(Box::from_raw(ptr));
-            } else {
-                (*ptr).dead = true;
-            }
-            return r.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp));
+            (*ptr).dead = true;
         }
         (*ptr).depth += 1;
         let r = (*ptr).state.msg(hwnd, msg, wp, lp);
@@ -79,6 +72,9 @@ unsafe extern "system" fn wndproc<T: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, 
     }
 }
 
+/// Creates a window whose messages go to `state`. The class is registered on first use with
+/// `wndproc::<T>`, so a class name must always be used with the same `T`. Returns a null HWND
+/// on failure.
 #[allow(clippy::too_many_arguments)]
 pub fn create<T: Handler>(
     class: &str,

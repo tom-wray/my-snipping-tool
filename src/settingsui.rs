@@ -195,11 +195,17 @@ impl SettingsWin {
     }
 
     fn apply(&mut self, f: impl FnOnce(&mut Settings)) {
-        let mut s = settings::get();
+        let old = settings::get();
+        let mut s = old.clone();
         f(&mut s);
         settings::save(&s);
         theme::invalidate();
-        crate::reregister_hotkeys(true);
+        // Only when hotkeys changed or were suspended for recording, so other switches don't
+        // repeat a "shortcut already in use" notice.
+        let keys = |s: &Settings| [s.hk_region.clone(), s.hk_screen.clone(), s.hk_window.clone(), s.hk_ocr.clone(), s.hk_color.clone(), s.hk_scroll.clone(), s.hk_record.clone()];
+        if self.recording.is_some() || keys(&old) != keys(&s) {
+            crate::reregister_hotkeys(true);
+        }
     }
 
     fn activate(&mut self, hwnd: HWND, i: usize, part: usize) {
@@ -296,8 +302,8 @@ impl SettingsWin {
             c.push_str(&name);
             c
         };
-        self.recording = None;
         self.apply(|s| set(s, combo));
+        self.recording = None;
         win::invalidate(hwnd);
     }
 
@@ -533,10 +539,11 @@ impl Handler for SettingsWin {
                             // Keep the focused row on screen.
                             if let Some((_, r)) = self.layout(hwnd).into_iter().find(|(i, _)| *i == f[next]) {
                                 let (_, h) = win::client_size(hwnd);
+                                let margin = 20.0 * self.s(hwnd);
                                 if r.top < 0.0 {
-                                    self.scroll += r.top - 20.0;
+                                    self.scroll += r.top - margin;
                                 } else if r.bottom > h as f32 {
-                                    self.scroll += r.bottom - h as f32 + 20.0;
+                                    self.scroll += r.bottom - h as f32 + margin;
                                 }
                                 self.clamp_scroll(hwnd);
                             }

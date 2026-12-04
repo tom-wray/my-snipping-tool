@@ -32,7 +32,7 @@ fn write_to(stream: &IStream, img: &Image, format: &str, quality: u8) -> Result<
         let mut frame: Option<IWICBitmapFrameEncode> = None;
         let mut props: Option<IPropertyBag2> = None;
         enc.CreateNewFrame(&mut frame, &mut props)?;
-        let frame = frame.unwrap();
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
         if jpg {
             if let Some(p) = &props {
                 let mut name = util::wide("ImageQuality");
@@ -93,7 +93,7 @@ pub fn save_file(img: &Image, path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    std::fs::write(path, bytes).map_err(|_| windows::core::Error::empty())
+    Ok(std::fs::write(path, bytes)?)
 }
 
 /// A free file name in `dir` such as `Screenshot 2026-12-01 14.03.22.png`.

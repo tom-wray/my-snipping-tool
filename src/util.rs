@@ -6,7 +6,7 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -17,7 +17,7 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// UTF-16 without a terminator, for DirectWrite calls that take a slice.
+/// UTF-16 without a terminator, for calls that take a slice.
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -129,11 +129,14 @@ pub fn default_save_dir() -> PathBuf {
     base.join("Pictures").join("Screenshots")
 }
 
-/// `%USERPROFILE%\\Videos\\Screen Recordings`, where Windows' own recorder saves.
+/// `%USERPROFILE%\Videos\Screen Recordings`, where Windows' own recorder saves.
 pub fn default_video_dir() -> PathBuf {
     let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(exe_dir);
     base.join("Videos").join("Screen Recordings")
 }
+
+/// Snip's own per-user registry key.
+pub const SNIP_KEY: &str = "Software\\Snip";
 
 pub fn reg_get_dword(path: &str, name: &str) -> Option<u32> {
     let mut v: u32 = 0;
@@ -149,11 +152,7 @@ pub fn reg_get_dword(path: &str, name: &str) -> Option<u32> {
             Some(&mut size),
         )
     };
-    if r.is_ok() {
-        Some(v)
-    } else {
-        None
-    }
+    r.is_ok().then_some(v)
 }
 
 pub fn reg_get_string(path: &str, name: &str) -> Option<String> {
@@ -178,33 +177,8 @@ pub fn reg_get_string(path: &str, name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
 }
 
-pub fn reg_set_string(path: &str, name: &str, value: &str) -> bool {
-    unsafe {
-        let mut key = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            &hstr(path),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let w = wide(value);
-        let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
-        let ok = RegSetValueExW(key, &hstr(name), None, REG_SZ, Some(bytes)).is_ok();
-        let _ = RegCloseKey(key);
-        ok
-    }
-}
-
-pub fn reg_set_dword(path: &str, name: &str, value: u32) -> bool {
+/// Creates the key if needed and writes one value.
+fn reg_set(path: &str, name: &str, ty: REG_VALUE_TYPE, data: &[u8]) -> bool {
     unsafe {
         let mut key = HKEY::default();
         if RegCreateKeyExW(HKEY_CURRENT_USER, &hstr(path), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None)
@@ -212,18 +186,25 @@ pub fn reg_set_dword(path: &str, name: &str, value: u32) -> bool {
         {
             return false;
         }
-        let ok = RegSetValueExW(key, &hstr(name), None, REG_DWORD, Some(&value.to_le_bytes())).is_ok();
+        let ok = RegSetValueExW(key, &hstr(name), None, ty, Some(data)).is_ok();
         let _ = RegCloseKey(key);
         ok
     }
 }
 
+pub fn reg_set_string(path: &str, name: &str, value: &str) -> bool {
+    let bytes: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
+    reg_set(path, name, REG_SZ, &bytes)
+}
+
+pub fn reg_set_dword(path: &str, name: &str, value: u32) -> bool {
+    reg_set(path, name, REG_DWORD, &value.to_le_bytes())
+}
+
 pub fn reg_delete_value(path: &str, name: &str) {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &hstr(path), None, KEY_READ | KEY_WRITE, &mut key)
-            .is_ok()
-        {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &hstr(path), None, KEY_SET_VALUE, &mut key).is_ok() {
             let _ = RegDeleteValueW(key, &hstr(name));
             let _ = RegCloseKey(key);
         }

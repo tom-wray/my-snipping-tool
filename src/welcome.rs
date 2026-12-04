@@ -117,7 +117,6 @@ impl Welcome {
             p.text("Got it", b, 13.0 * s, 600, t.on_accent, Align::Center);
             let f = if self.focus == 0 { a } else { b };
             p.round_stroke(gfx::inset(f, -3.0 * s), 6.0 * s, t.text, 1.5 * s);
-            let _ = h;
             let _ = rt.EndDraw(None, None);
         }
     }
@@ -176,7 +175,9 @@ impl Handler for Welcome {
 }
 
 pub fn show() {
-    if OPEN.with(|o| o.get()) != 0 {
+    let existing = OPEN.with(|o| o.get());
+    if existing != 0 {
+        win::force_foreground(HWND(existing as *mut _));
         return;
     }
     let c = util::cursor_pos();
@@ -193,14 +194,14 @@ pub fn show() {
     OPEN.with(|o| o.set(hwnd.0 as isize));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        win::force_foreground(hwnd);
     }
+    win::force_foreground(hwnd);
 }
 
 /// Shows the card the first time Snip runs.
 pub fn show_once() {
-    if util::reg_get_dword("Software\\Snip", "Welcomed") != Some(1) {
-        util::reg_set_dword("Software\\Snip", "Welcomed", 1);
+    if util::reg_get_dword(util::SNIP_KEY, "Welcomed") != Some(1) {
+        util::reg_set_dword(util::SNIP_KEY, "Welcomed", 1);
         show();
     }
 }
