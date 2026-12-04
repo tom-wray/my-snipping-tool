@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: TomWray.Snip
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Tom Wray
+PublisherUrl: https://github.com/tom-wray
+PackageName: Snip
+PackageUrl: https://github.com/tom-wray/my-snipping-tool
+License: MIT
+LicenseUrl: https://github.com/tom-wray/my-snipping-tool/blob/HEAD/LICENSE
+ShortDescription: A fast screenshot and screen recording tool for Windows.
+Description: |-
+  Snip lives in the system tray and opens a frozen-screen overlay the moment you press its
+  hotkey. Capture an area, window or screen across multiple monitors, annotate in a built-in
+  editor, copy text with OCR, pin captures, record the screen with sound and webcam, and trim
+  and export recordings to MP4 or GIF. Single exe, offline, no admin rights.
+Tags:
+  - screenshot
+  - screen-capture
+  - screen-recorder
+  - snipping-tool
+  - ocr
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

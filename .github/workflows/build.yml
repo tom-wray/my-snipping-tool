@@ -7,37 +7,42 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write  # needed to publish releases
+  contents: write  # publishing releases
+  actions: read    # SignPath downloads the unsigned build artifact
 
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      # Signing turns on once these are set in the repository settings (see SIGNING.md).
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build release exe
-        run: cargo build --release
+
+      - name: Build
+        run: cargo build --release --locked
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --locked
       - name: Clippy
-        run: cargo clippy --release -- -D clippy::correctness
+        run: cargo clippy --release --locked -- -D clippy::correctness
+
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/Snip.exe dist/
-          Get-Item dist/Snip.exe | Select-Object Name, Length
-          $hash = (Get-FileHash dist/Snip.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  Snip.exe" | Out-File -Encoding ascii dist/Snip.exe.sha256
-          Get-Content dist/Snip.exe.sha256
-      - uses: actions/upload-artifact@v4
+      - name: Upload unsigned exe
+        id: upload
+        uses: actions/upload-artifact@v4
         with:
           name: Snip-windows-x64
           path: dist/Snip.exe
 
-      # On the default branch: if Cargo.toml has a version with no release yet, publish one.
-      # So releasing is just bumping `version` in Cargo.toml and pushing.
+      # Releasing is just bumping `version` in Cargo.toml: on the default branch, a version
+      # with no release yet gets one.
       - name: Check for a new version
         id: version
         if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -50,8 +55,34 @@ jobs:
           $new = if ($LASTEXITCODE -eq 0) { 'false' } else { 'true' }
           "tag=v$ver" >> $env:GITHUB_OUTPUT
           "new=$new" >> $env:GITHUB_OUTPUT
+          # 0.x versions are published as pre-releases; 1.0 and later as normal releases.
+          "prerelease=$($ver.StartsWith('0.'))".ToLower() >> $env:GITHUB_OUTPUT
           Write-Host "Version v$ver, new release: $new"
-          exit 0  # "release not found" above is the expected case, not a failure
+          exit 0  # "release not found" is the expected case here
+
+      - name: Sign with SignPath
+        if: steps.version.outputs.new == 'true' && env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: snip
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Use the signed exe
+        if: steps.version.outputs.new == 'true' && env.SIGNPATH_API_TOKEN != ''
+        shell: pwsh
+        run: Copy-Item signed/Snip.exe dist/Snip.exe -Force
+
+      - name: Checksum
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist/Snip.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  Snip.exe" | Out-File -Encoding ascii dist/Snip.exe.sha256
+          Get-Content dist/Snip.exe.sha256
       - name: Publish release
         if: steps.version.outputs.new == 'true'
         uses: softprops/action-gh-release@v2
@@ -60,7 +91,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Snip ${{ steps.version.outputs.tag }}
           generate_release_notes: true
-          prerelease: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
           files: |
             dist/Snip.exe
             dist/Snip.exe.sha256

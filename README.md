@@ -1,182 +1,202 @@
-# Snip
+<p align="center"><img src="assets/snip.png" width="96" alt="Snip icon"></p>
 
-A fast, lightweight screenshot tool for Windows 10 and 11, written in Rust.
+<h1 align="center">Snip</h1>
 
-- **Fast.** Snip waits in the notification area and opens a frozen-screen overlay as soon as you press the hotkey.
-- **Small.** A single exe that needs no runtime and no installer, and draws with Direct2D.
-- **Offline.** It never uploads anything. The only network use is checking GitHub for updates, and that only happens when you ask or turn on the daily check.
-- **No admin rights.** It runs as your normal user.
-- **Multiple monitors.** It handles screens with different scaling, and a selection can span them. HDR screens are captured with correct brightness.
+<p align="center">A fast screenshot and screen recording tool for Windows 10 and 11.</p>
 
-## Shortcuts
+Snip sits in the notification area and opens a frozen-screen overlay the moment you press its
+hotkey. Select an area, a window or a whole screen, mark it up, and copy, save or pin it. It
+also records the screen with sound and webcam, and has a small video editor for trimming and
+annotating recordings.
+
+- **Quick.** Nothing starts up when you press the key; the overlay is already prepared.
+- **One small exe.** No runtime, no installer needed, under 1 MB.
+- **Offline and private.** Nothing is uploaded. The only network use is checking GitHub for
+  updates, and only when you ask or turn on the daily check.
+- **No admin rights**, and no keyboard hooks.
+- **Multiple monitors** with different scaling, and HDR screens, are handled properly.
+
+## Features
+
+**Capturing**
+- Area, freeform, window, screen or all screens, with a magnifier and pixel coordinates.
+- Window snapping: click a window to capture exactly that window.
+- Adjust the selection before capturing (hold `Shift` as you let go).
+- Timed capture (3, 5 or 10 s) that captures the live screen, so menus and hover states show.
+- Copy text from the screen (Windows' built-in OCR), pick a colour, scrolling capture.
+- Hold `Ctrl` to skip the editor and just copy (or the reverse, depending on your setting).
+
+**Editing screenshots**
+- Arrows, lines, rectangles, ellipses, pen, highlighter, text, numbered steps.
+- Blur, spotlight (darken everything else) and a magnifier lens.
+- Crop, resize, four sizes, filled and outlined shapes, arrow and text styles, undo and redo.
+- Copy, save (PNG or JPG), pin on top of other windows, or copy the text in an area.
+
+**Recording**
+- Area, window or screen to MP4 (H.264 + AAC), using the hardware encoder when available.
+- System sound and microphone, a webcam bubble, click highlights.
+- Follows a window if you move it while recording.
+- 3-2-1 countdown, pause and resume, and a control bar that isn't recorded.
+
+**Editing recordings**
+- Timeline with thumbnails, zoom and sound preview.
+- Trim, split, delete parts and change their speed (0.5× to 4×).
+- Timed text, arrows, boxes, drawings, steps, spotlights, blur and smooth zoom-ins.
+- Crop, mute, and export to MP4 or GIF.
+
+## Install
+
+Download `Snip.exe` from the [latest release](https://github.com/tom-wray/my-snipping-tool/releases)
+and run it. It offers to install itself to `%LOCALAPPDATA%\Programs\Snip` with a Start menu
+shortcut and an entry in **Settings → Apps** for uninstalling. No admin rights are needed. If
+you'd rather not install, choose *No* and it runs from wherever it is.
+
+Updates: **Check for updates…** in the tray menu downloads the newest release, verifies its
+SHA-256 checksum, swaps the exe and restarts. There's also an optional daily check.
+
+> Until releases are code signed, Windows SmartScreen may warn the first time you run a new
+> download: choose *More info → Run anyway*.
+
+## Getting started
 
 | Hotkey | Action |
 |---|---|
-| `PrtSc` | Capture an area. Drag to select an area, click a window, or click empty desktop for that screen |
-| `Shift+PrtSc` | Capture the screen under the cursor straight away |
+| `PrtSc` | Capture an area (drag, click a window, or click the desktop for that screen) |
+| `Shift+PrtSc` | Capture the screen under the pointer |
 | `Alt+PrtSc` | Capture a window |
-| `Ctrl+PrtSc` | Copy text from the screen (OCR) |
-| `Ctrl+Shift+PrtSc` | Pick a colour (copies the hex code) |
+| `Ctrl+PrtSc` | Copy text from the screen |
+| `Ctrl+Shift+PrtSc` | Pick a colour |
 | `Ctrl+Alt+PrtSc` | Scrolling capture |
-| `Ctrl+Alt+R` | Record the screen to MP4 (press again to stop) |
+| `Ctrl+Alt+R` | Start or stop a recording |
 
-Clicking the tray icon also captures an area. Right-click it for timed capture, recent captures, **Settings…**, the shortcut list and more. All shortcuts can be changed in Settings: click a shortcut and press the new keys.
+Clicking the tray icon also captures an area; right-click it for everything else. Shortcuts
+can be changed in **Settings…**: click one and press the new keys.
 
-> Windows 11 sends `PrtSc` to its own Snipping Tool by default. On first run Snip offers to switch that off; you can change it back any time with **Print Screen opens Snip** in the tray menu. If the Snipping Tool still opens afterwards, sign out and back in once.
+Windows 11 sends `PrtSc` to its own Snipping Tool by default. On first run Snip offers to turn
+that off, and **Print Screen opens Snip** in Settings switches it back. If the Snipping Tool
+still opens afterwards, sign out and back in once.
 
-### In the overlay
+## Keyboard reference
 
-- `R` Rectangle, `F` Freeform, `W` Window, `S` Screen, `A` all screens.
-- The dropdown next to the mode buttons switches the capture type (screenshot, record video, copy text, pick a colour, scrolling capture) and sets a 3, 5 or 10 second timer. With a timer on, choose the area first, then get the screen ready (open a menu, hover a button); a countdown shows next to the area and it's captured live when it reaches zero. `X` (screenshot), `V` (video), `T` (text), `P` (colour) and `L` (scrolling) switch the type too.
-- **Adjusting the area.** Hold `Shift` as you let go of the mouse to adjust the area before capturing: drag its edges or middle, use the arrow keys to move it (`Shift` for 10 px, `Ctrl` to resize), then press `Enter`, double-click it or click **Capture**. `Esc` starts again. Settings → *Adjust the area before capturing* makes this the default, and `Shift` then captures straight away.
-- Hold `Ctrl` while finishing a selection (releasing the drag or clicking a window or screen) to just copy it to the clipboard without opening the editor.
-- Arrow keys move the cursor by one pixel.
-- `C` copies the colour under the cursor and `M` turns the magnifier on or off.
-- `Esc` or right-click cancels.
-
-### In the editor
-
-**Tools**
-
-| Key | Tool |
-|---|---|
-| `V` | Select / move |
-| `A` | Arrow |
-| `L` | Line |
-| `R` | Rectangle |
-| `E` | Ellipse |
-| `P` | Pen |
-| `H` | Highlighter |
-| `T` | Text |
-| `N` | Numbered step |
-| `B` | Blur |
-| `S` | Spotlight (darkens everything outside the area) |
-| `M` | Magnifier (a round lens showing a detail at 2×) |
-| `C` | Crop |
-
-Hold `Shift` to keep lines at 45° steps and rectangles or ellipses square.
-
-The colour button also sets the size and the style of the current tool: outline, tinted or solid shapes; normal, double-headed or open arrows; solid, dashed or dotted lines; and outlined, labelled or plain text. With the select tool, changes apply to the selected annotation.
-
-**Style and editing**
+<details>
+<summary><b>Capture overlay</b></summary>
 
 | Key | Action |
 |---|---|
-| `1`–`8` | Choose a colour |
-| `[` / `]` | Smaller / larger (four sizes) |
-| `Delete` | Remove the selected annotation |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `R` `F` `W` `S` `A` | Rectangle, freeform, window, screen, all screens |
+| `X` `V` `T` `P` `L` | Screenshot, video, text, colour, scrolling capture |
+| `Shift` on release | Adjust the area first: drag edges or middle, arrows move (`Shift` 10 px, `Ctrl` resizes), `Enter` captures |
+| `Ctrl` on release | Just copy instead of opening the editor (or the reverse) |
+| Arrow keys | Move the pointer by one pixel |
+| `C` | Copy the colour under the pointer |
+| `M` | Magnifier on or off |
+| `Esc` / right-click | Cancel |
 
-**Output**
+The dropdown in the capture bar switches the capture type and sets a timer. With a timer, choose
+the area first; a countdown runs in the middle of it and it's captured when it reaches zero.
+</details>
+
+<details>
+<summary><b>Screenshot editor</b></summary>
+
+| Key | Tool | | Key | Action |
+|---|---|---|---|---|
+| `V` | Select / move | | `1`–`8` | Colour |
+| `A` | Arrow | | `[` / `]` | Smaller / larger |
+| `L` | Line | | `Delete` | Remove the selected item |
+| `R` | Rectangle | | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `E` | Ellipse | | `Enter` / `Ctrl+C` | Copy (and close) |
+| `P` | Pen | | `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
+| `H` | Highlighter | | `Ctrl+P` | Pin on top |
+| `T` | Text | | `Ctrl+T` | Copy text |
+| `N` | Numbered step | | `Ctrl+Shift+C` | Save and copy the file path |
+| `B` | Blur | | `Ctrl+scroll`, `Ctrl+0`, `Ctrl+1` | Zoom, fit, 100% |
+| `S` | Spotlight | | `Space`+drag | Pan |
+| `M` | Magnifier | | `Tab` | Move through the toolbar |
+| `C` | Crop | | | |
+
+Hold `Shift` while drawing to keep lines at 45° and shapes square. The colour button also sets
+the size and style of the current tool, or of the selected item.
+</details>
+
+<details>
+<summary><b>Recording</b></summary>
+
+- With **Record video** chosen, the capture bar and the countdown card have webcam, system sound
+  and microphone switches. Your choices are remembered.
+- A frame marks the area and a small bar shows the time with webcam, sound, pause and stop
+  buttons. Neither is recorded. The webcam also shows a live preview where its bubble will be.
+- Stop with the bar, the tray menu or `Ctrl+Alt+R`. Recordings go to `Videos\Screen Recordings`
+  and open in the video editor (both can be changed in Settings).
+</details>
+
+<details>
+<summary><b>Video editor</b></summary>
 
 | Key | Action |
 |---|---|
-| `Enter` or `Ctrl+C` | Copy (and close) |
-| `Ctrl+S` | Save |
-| `Ctrl+Shift+S` | Save as |
-| `Ctrl+P` | Pin on top of other windows |
-| `Ctrl+T` | Copy text from the whole image. The text button also lets you drag over just part of it |
-| `Ctrl+Shift+C` | Save and copy the file's path |
+| `Space` | Play / pause (with sound) |
+| `←` / `→`, `Shift+←` / `Shift+→` | Step one frame, one second |
+| `S` | Split at the playhead |
+| `Delete` | Delete the selected part or item |
+| `V` `T` `A` `R` `P` `H` `N` `L` `B` `Z` `C` | Select, text, arrow, box, pen, highlighter, step, spotlight, blur, zoom, crop |
+| `M` | Mute |
+| `Ctrl+scroll` over the timeline, `Ctrl+=` / `Ctrl+-`, `Ctrl+0` | Zoom the timeline, fit |
+| `Ctrl+E` | Export MP4 |
 
-**View**
+Drag the ends of a part to trim it. Items you add show for 3 seconds from the playhead; drag the
+ends of their bars under the timeline to change that. GIFs are exported at up to 960 px wide
+and 15 fps.
+</details>
 
-| Key | Action |
-|---|---|
-| `Ctrl+scroll` | Zoom |
-| `Ctrl+0` | Fit the image to the window |
-| `Ctrl+1` | Zoom to 100% |
-| `Space`+drag or middle-drag | Pan |
+<details>
+<summary><b>Pinned captures</b></summary>
 
-`Tab` and `Shift+Tab` move through the toolbar buttons; `Enter` or `Space` presses the highlighted one.
+Drag to move, scroll to zoom, `Ctrl+scroll` for transparency, double-click or `Esc` to close,
+right-click for more.
+</details>
 
-### Recording
+## Settings and files
 
-Choose **Record video** in the overlay dropdown or the tray menu, or press `Ctrl+Alt+R`, then select an area, a window or a screen.
+**Settings…** in the tray menu covers shortcuts, what happens after a capture, folders, image
+format, frame rate, recording options, theme, starting with Windows and update checks. Changes
+apply immediately and are stored in `settings.ini` next to `Snip.exe`.
 
-- **Before you start.** With *Record video* chosen, the capture toolbar has webcam, system sound and microphone switches, and the countdown card has them too, so you can set them up before anything is recorded. Your choices are remembered.
-- **Countdown.** A 3-2-1 card appears in the middle of the area before recording starts (turn it off in Settings). Esc or a click on the number cancels.
-- **While recording.** A frame marks the area. A small bar shows the time, with buttons for the webcam, system sound, microphone, pause and stop. The frame and bar aren't recorded.
-- **Clicks.** Mouse clicks show as a brief yellow ripple, so viewers can see what you clicked. Turn it off in Settings.
-- **Windows that move.** When you record a window you clicked on, the recording follows it if you drag it somewhere else.
-- **Webcam.** The camera button adds your webcam as a round bubble in the bottom-right corner of the recording, and shows a live preview in that same spot so you can see it's on. If the camera can't be opened (for example because camera access is off in Windows privacy settings), Snip says so. It can be on by default in Settings.
-- **Audio.** The sound buttons can be switched during the recording, and Snip remembers your choice. System sound starts on and the microphone starts off.
-- **Stopping.** Use the bar, the tray menu or `Ctrl+Alt+R`.
-- **The file.** Recordings are saved as MP4 (H.264 video, AAC audio) to `Videos\Screen Recordings`. Snip uses the PC's hardware encoder when there is one, and DXGI Desktop Duplication when the area is on a single screen. You can change the folder and the frame rate in the settings.
-- **Editing.** The video editor opens when you stop. You can turn that off with `edit_after_record`.
+Also next to the settings:
+- `history`: recent captures, listed under **Recent captures** in the tray menu.
+- `snip.log`: a small log for troubleshooting. When it reaches 512 KB it's renamed to
+  `snip.old.log` (replacing the previous one), so it never takes more than about 1 MB.
 
-### Video editor
+## Privacy and security
 
-Opens after a recording, or with **Open image or video…** in the tray menu.
-
-- **Timeline.**
-  - Click or drag the ruler to move the playhead, then press `Space` to play.
-  - Drag the ends of a part to trim it.
-  - `S` splits at the playhead. Select a part and press `Delete` to cut it out.
-  - The speed button sets each part's speed, from 0.5× to 4×.
-- **Zooming the timeline.** `Ctrl+scroll` over the timeline zooms in for precise cuts and scrolling moves it. `Ctrl+=` / `Ctrl+-` zoom too, and `Ctrl+0` fits the whole video again.
-- **On the video.** Text, arrows, boxes, pen, highlighter, numbered steps, spotlights, blur and zoom-ins start at the playhead and show for 3 seconds. Each one gets a bar under the timeline: drag its ends to change when it shows, or drag the middle to move it. Blur covers the whole video unless you shorten it.
-- **Crop.** Draw the area to keep. Zoom-ins ease in and out smoothly.
-- **Audio.** Mute the audio with the speaker button or `M`.
-- **Export.** Export to MP4 (`Ctrl+E`), or to an animated GIF of up to 960 px wide at 15 fps. Exports run in the background and you can cancel them.
-
-The preview plays with sound, with cuts, speed changes and muting applied.
-
-### Pinned captures
-
-- Drag to move.
-- Scroll to zoom, and `Ctrl+scroll` to change the transparency.
-- Double-click or press `Esc` to close.
-- Right-click for copy, save and opacity.
-
-## Installing and updating
-
-Download `Snip.exe` from the [Releases page](https://github.com/tom-wray/my-snipping-tool/releases) and run it. It offers to install itself:
-
-- **Where it goes.** It copies itself to `%LOCALAPPDATA%\Programs\Snip`, adds a Start menu shortcut and registers an entry in **Settings → Apps**. No admin rights are needed.
-- **Uninstalling.** Use **Settings → Apps** like any other app. This removes Snip, its settings and its capture history; screenshots you saved are kept.
-- **Not installing.** Choose *No* to run Snip from wherever it is. You can install it later from the tray menu.
-- **Updating.** **Check for updates…** in the tray menu downloads the newest release, checks its SHA-256, swaps the exe and restarts Snip. Turn on **Check for updates daily** to get a notice when there's a new version; it's off by default.
-
-The update check is the only part of Snip that uses the network. It only contacts `api.github.com` and GitHub's download servers, only when you ask or have turned on the daily check, and it uses the Windows proxy settings.
-
-## Settings
-
-Open **Settings…** from the tray menu. Changes apply straight away. You can:
-
-- change any shortcut by clicking it and pressing the new keys (`Backspace` turns it off)
-- choose whether a capture opens the editor or only copies, and whether to adjust the area first
-- set the screenshots and recordings folders, the image format and the frame rate
-- turn click ripples, window following and the webcam bubble on or off
-- choose the theme, start with Windows, the daily update check, and whether Print Screen opens Snip
-
-Everything is stored in `settings.ini` next to `Snip.exe`, which you can also edit by hand.
-
-**Troubleshooting.** Snip writes a small log (`snip.log`, next to the settings) that records things like startup, how quickly the overlay appeared, recordings and errors. It never grows past 512 KB: the older half is kept as `snip.old.log` and anything before that is deleted. **Open log file** is in the tray menu and in Settings.
-
-Every capture is also kept in a `history` folder; the number of captures kept is set in `settings.ini`. Open them from **Recent captures** in the tray menu.
+- **Network:** only GitHub, only to check for and download Snip's own updates.
+- **Hotkeys** use `RegisterHotKey`; Snip never sees your other keystrokes.
+- **No elevation:** the manifest requests `asInvoker`.
+- **Startup** is off unless you turn it on (one value under `HKCU\...\Run`).
+- **Screen capture** windows of Snip's own (the countdown, recording bar and frame) are excluded
+  from capture, so they don't end up in your images.
 
 ## Building
 
-```bash
+Requires Rust (MSVC toolchain) and the Visual Studio C++ build tools.
+
+```
 cargo build --release
 ```
 
-This produces `target/release/Snip.exe`. Every push is also built on GitHub Actions, and the exe can be downloaded from the run's **Artifacts**.
+The exe is `target/release/Snip.exe`. Tests run with `cargo test`. Every push is built and
+tested on GitHub Actions; releasing is described in [DISTRIBUTING.md](DISTRIBUTING.md).
 
-## Security notes
+## Code signing policy
 
-Things to know if you run Snip on a managed work laptop:
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org) (once the project is accepted; see
+[SIGNING.md](SIGNING.md)).
 
-- **Network access only for updates.** Snip only contacts GitHub, and only to check for and download its own updates: when you choose *Check for updates*, or once a day if you turn that on. Everything else stays on your PC.
-- **Standard hotkeys.** Global shortcuts use `RegisterHotKey`. Snip does not install a keyboard hook, so it never sees your other keystrokes.
-- **No elevation.** The manifest asks for `asInvoker`, so Snip never requests admin rights.
-- **Startup is opt-in.** "Start with Windows" is off until you turn it on. It writes a single entry to `HKCU\...\Run`.
-- **Unsigned exe.** SmartScreen may warn on the first run: choose *More info → Run anyway*.
+- Committers, reviewers and approvers: [Tom Wray](https://github.com/tom-wray)
+- Privacy: this program will not transfer any information to other networked systems unless
+  specifically requested by the user or the person installing or operating it.
 
-## Releases
+## License
 
-Download the latest `Snip.exe` from the [Releases page](https://github.com/tom-wray/my-snipping-tool/releases/latest).
-
-To publish a new version, bump `version` in `Cargo.toml` and push to the default branch. The
-build workflow notices there is no release for that version yet, creates one (tag `v<version>`)
-and attaches `Snip.exe` and its SHA-256 checksum.
+[MIT](LICENSE) © 2026 Tom Wray
