@@ -47,6 +47,7 @@ pub enum Icon {
     Zoom,
     Film,
     Spotlight,
+    More,
     Webcam,
 }
 
@@ -268,6 +269,12 @@ pub fn draw(p: &Painter, icon: Icon, cx: f32, cy: f32, size: f32, c: D2D1_COLOR_
             p.ellipse(x, y, 1.8 * s, 1.8 * s, c);
             line(5.0, 14.0, 11.0, 14.0);
             line(8.0, 12.5, 8.0, 14.0);
+        }
+        Icon::More => {
+            for x in [3.5, 8.0, 12.5] {
+                let (a, b) = m(x, 8.0);
+                p.ellipse(a, b, 1.4 * s, 1.4 * s, c);
+            }
         }
         Icon::Spotlight => {
             for (x, y, ww, hh) in [(1.5, 1.5, 13.0, 3.0), (1.5, 11.5, 13.0, 3.0), (1.5, 4.5, 3.0, 7.0), (11.5, 4.5, 3.0, 7.0)] {

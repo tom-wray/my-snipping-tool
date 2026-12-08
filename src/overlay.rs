@@ -86,9 +86,11 @@ struct Tile {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Btn {
+    /// Screenshot or video, the two main kinds of capture.
+    Kind(Purpose),
     Mode(Mode),
     AllScreens,
-    /// Dropdown for the capture type (screenshot, text, colour, scrolling) and delay.
+    /// Dropdown with freeform, the other capture types (text, colour, scrolling) and timers.
     Menu,
     /// Recording options (webcam, sound, microphone), shown when recording.
     Rec(crate::record::RecOption),
@@ -97,16 +99,16 @@ enum Btn {
 
 #[derive(Clone, Copy, PartialEq)]
 enum MenuItem {
+    Freeform,
     Purpose(Purpose),
     Delay(u32),
 }
 
 /// Rows before this index are capture types; the rest are timers.
-const MENU_TYPES: usize = 5;
+const MENU_TYPES: usize = 4;
 
-const MENU: [MenuItem; 8] = [
-    MenuItem::Purpose(Purpose::Capture),
-    MenuItem::Purpose(Purpose::Record),
+const MENU: [MenuItem; 7] = [
+    MenuItem::Freeform,
     MenuItem::Purpose(Purpose::Text),
     MenuItem::Purpose(Purpose::Color),
     MenuItem::Purpose(Purpose::Scroll),
@@ -209,9 +211,10 @@ impl Overlay {
 
     fn buttons(&self) -> Vec<Btn> {
         use Mode::*;
-        let mut v = match self.purpose {
-            Purpose::Capture => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen), Btn::AllScreens],
-            Purpose::Text => vec![Btn::Mode(Region), Btn::Mode(Freeform), Btn::Mode(Window), Btn::Mode(Screen)],
+        let mut v = vec![Btn::Kind(Purpose::Capture), Btn::Kind(Purpose::Record)];
+        v.extend(match self.purpose {
+            Purpose::Capture => vec![Btn::Mode(Region), Btn::Mode(Window), Btn::Mode(Screen), Btn::AllScreens],
+            Purpose::Text => vec![Btn::Mode(Region), Btn::Mode(Window), Btn::Mode(Screen)],
             Purpose::Scroll => vec![Btn::Mode(Region), Btn::Mode(Window)],
             Purpose::Record => {
                 let mut v = vec![Btn::Mode(Region), Btn::Mode(Window), Btn::Mode(Screen)];
@@ -219,14 +222,15 @@ impl Overlay {
                 v
             }
             Purpose::Color => vec![],
-        };
+        });
         v.push(Btn::Menu);
         v.push(Btn::Close);
         v
     }
 
     fn has_mode(&self, m: Mode) -> bool {
-        self.buttons().contains(&Btn::Mode(m))
+        // Freeform lives in the dropdown rather than on the bar.
+        (m == Mode::Freeform && matches!(self.purpose, Purpose::Capture | Purpose::Text)) || self.buttons().contains(&Btn::Mode(m))
     }
 
     fn set_purpose(&mut self, hwnd: HWND, p: Purpose) {
@@ -292,6 +296,7 @@ impl Overlay {
         // Dividers go before the Menu button (when there are mode buttons) and before Close.
         let gap_before = |i: usize, b: &Btn| match b {
             Btn::Menu => i > 0,
+            Btn::Mode(Mode::Region) => true,
             Btn::Rec(crate::record::RecOption::Webcam) => true,
             Btn::Close => true,
             _ => false,
@@ -491,6 +496,7 @@ impl Overlay {
 
     fn press_button(&mut self, hwnd: HWND, b: Btn) {
         match b {
+            Btn::Kind(p) => self.set_purpose(hwnd, p),
             Btn::Mode(m) => {
                 self.mode = m;
                 self.update_hover();
@@ -515,6 +521,15 @@ impl Overlay {
 
     fn press_menu(&mut self, hwnd: HWND, it: MenuItem) {
         match it {
+            MenuItem::Freeform => {
+                if !matches!(self.purpose, Purpose::Capture | Purpose::Text) {
+                    self.set_purpose(hwnd, Purpose::Capture);
+                }
+                self.mode = Mode::Freeform;
+                self.menu_open = false;
+                self.update_hover();
+                win::invalidate(hwnd);
+            }
             MenuItem::Purpose(p) => self.set_purpose(hwnd, p),
             MenuItem::Delay(secs) => {
                 if self.purpose != Purpose::Color {
@@ -719,7 +734,7 @@ impl Overlay {
         let s = self.scale();
         p.panel(bar, 8.0 * s, t.surface, t.surface_border, 10.0 * s);
         for (i, (b, r)) in self.button_rects().into_iter().enumerate() {
-            let active = matches!(b, Btn::Mode(m) if m == self.mode) || (b == Btn::Menu && self.menu_open);
+            let active = matches!(b, Btn::Mode(m) if m == self.mode) || matches!(b, Btn::Kind(k) if k == self.purpose) || (b == Btn::Menu && self.menu_open);
             let inner = gfx::inset(r, 2.0 * s);
             if active {
                 p.round(inner, 4.0 * s, t.selected);
@@ -740,7 +755,13 @@ impl Overlay {
             }
             if b == Btn::Menu {
                 let cy = (r.top + r.bottom) / 2.0;
-                icons::draw(p, purpose_icon(self.purpose), r.left + 20.0 * s, cy, 16.0 * s, t.text);
+                // Shows what's chosen from the dropdown, or "more" when nothing is.
+                let (icon, col) = match self.purpose {
+                    Purpose::Text | Purpose::Color | Purpose::Scroll => (purpose_icon(self.purpose), t.accent),
+                    _ if self.mode == Mode::Freeform => (Icon::Freeform, t.accent),
+                    _ => (Icon::More, t.text),
+                };
+                icons::draw(p, icon, r.left + 20.0 * s, cy, 16.0 * s, col);
                 icons::draw(p, Icon::ChevronDown, r.right - 15.0 * s, cy, 10.0 * s, t.text_dim);
                 if let Some(d) = self.delay {
                     // A small badge showing the timer is on.
@@ -751,6 +772,7 @@ impl Overlay {
                 continue;
             }
             let icon = match b {
+                Btn::Kind(k) => purpose_icon(k),
                 Btn::Mode(Mode::Region) => Icon::Rect,
                 Btn::Mode(Mode::Freeform) => Icon::Freeform,
                 Btn::Mode(Mode::Window) => Icon::Window,
@@ -772,12 +794,14 @@ impl Overlay {
         if let Some(i) = self.hover_btn.filter(|_| !self.menu_open) {
             let (b, r) = self.button_rects()[i];
             let tip = match b {
+                Btn::Kind(Purpose::Record) => "Record video  (V)",
+                Btn::Kind(_) => "Screenshot  (X)",
                 Btn::Mode(Mode::Region) => "Rectangle  (R)",
                 Btn::Mode(Mode::Freeform) => "Freeform  (F)",
                 Btn::Mode(Mode::Window) => "Window  (W)",
                 Btn::Mode(Mode::Screen) => "Full screen  (S)",
                 Btn::AllScreens => "All screens  (A)",
-                Btn::Menu => "Capture type and timer",
+                Btn::Menu => "Freeform, copy text, colour, scrolling and timers",
                 Btn::Rec(o) => crate::record::option_tip(o),
                 Btn::Close => "Close  (Esc)",
             };
@@ -801,6 +825,7 @@ impl Overlay {
         p.panel(panel, 8.0 * s, t.surface, t.surface_border, 12.0 * s);
         for (i, (it, r)) in rows.iter().enumerate() {
             let (icon, label, key) = match it {
+                MenuItem::Freeform => (Icon::Freeform, "Freeform area".to_string(), "F".to_string()),
                 MenuItem::Purpose(Purpose::Capture) => (Icon::Camera, "Screenshot".to_string(), st.hk_region.clone()),
                 MenuItem::Purpose(Purpose::Text) => (Icon::Ocr, "Copy text".to_string(), st.hk_ocr.clone()),
                 MenuItem::Purpose(Purpose::Color) => (Icon::Eyedropper, "Pick a colour".to_string(), st.hk_color.clone()),
@@ -809,6 +834,7 @@ impl Overlay {
                 MenuItem::Delay(n) => (Icon::Timer, format!("{n} second timer"), String::new()),
             };
             let current = match it {
+                MenuItem::Freeform => self.mode == Mode::Freeform,
                 MenuItem::Purpose(pp) => *pp == self.purpose,
                 MenuItem::Delay(n) => self.delay == Some(*n),
             };

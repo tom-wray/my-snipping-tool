@@ -92,7 +92,7 @@ still opens afterwards, sign out and back in once.
 | `M` | Magnifier on or off |
 | `Esc` / right-click | Cancel |
 
-The dropdown in the capture bar switches the capture type and sets a timer. With a timer, choose
+The capture bar starts with **Screenshot** and **Video**. Its dropdown has freeform selection, copy text, pick a colour, scrolling capture and the timers. With a timer, choose
 the area first; a countdown runs in the middle of it and it's captured when it reaches zero.
 </details>
 
